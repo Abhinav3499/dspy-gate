@@ -1,14 +1,87 @@
 # `dspy-gate` — High-Level Design (HLD)
 
 ## 1. Overview
-`dspy-gate` is a lightweight Python CLI and GitHub Action for CI/CD LLM regression testing, spec-compliance gating, and automated model migration built on DSPy (`>=3.0`).
 
-Instead of treating prompts as static strings, `dspy-gate` treats compiled DSPy module state as immutable, versioned artifacts (`compile_id`). When code, signatures, evaluation data, or the target LLM changes, `dspy-gate`:
-1. Evaluates the pipeline against a versioned JSONL dataset using deterministic (or optional judge) metrics.
-2. Tracks mean score (`accuracy`), strict `pass_rate`, p50/p95 latency, token usage, and estimated cost per 1k requests.
-3. Compares results against a pinned baseline artifact and enforces configured budgets.
-4. Produces a Rich terminal summary and a Markdown PR diff report showing test-case flips (`PASS -> FAIL` / `FAIL -> PASS`) and earliest-stage cascade attribution for multi-step pipelines.
-5. Automates re-compilation across DSPy optimizers (`BootstrapFewShot`, `MIPROv2`, `GEPA`, or `none`) to recover accuracy when migrating to a new model.
+### The Problem: Why Regular Tests Aren't Enough for LLM Apps
+In traditional software, if you change a function and open a pull request, automated tests (`pytest`) tell you immediately whether you broke something. If tests fail, the PR is blocked.
+
+LLM-powered apps don't have that safety net by default:
+- **Silent regressions:** A small wording tweak, a new DSPy pipeline step, or a model update from your provider can fix one case while quietly breaking five others that used to pass.
+- **Hard-to-debug multi-step failures:** If an AI workflow has Step 1 → Step 2 and the final answer is wrong, looking only at the final score doesn't tell you whether Step 1 made the mistake or Step 2 did.
+- **Painful model switches:** Prompts tuned by hand for an expensive model often lose accuracy when moved to a cheaper or local model, forcing developers to guess and rewrite prompts manually.
+- **Hidden cost and speed spikes:** An edit might keep accuracy high while doubling token usage (cost) or blowing past your latency limit.
+
+`dspy-gate` solves this by acting like **pytest + a performance/cost gate + an automated prompt tuner** inside your CI/CD pipeline (built as a Python CLI and GitHub Action).
+
+---
+
+### Quick Mental Model: What Is DSPy?
+If you're new to **DSPy**, think of it as separating *what* your AI steps should do from the exact wording sent to the model:
+- Instead of maintaining giant hand-written prompt strings, you define typed Python **signatures** (e.g., *"take `alert_text`, return `severity`"*).
+- You chain those steps together inside a Python class (a **module** / pipeline).
+- DSPy **optimizers** (`BootstrapFewShot`, `MIPROv2`, `GEPA`) act like a lightweight compile step: they test candidate instructions and few-shot examples against your labeled training examples, score them with your metric, and pick the best-performing setup.
+- The result is saved as a plain JSON file (`dspy_state.json`) containing the tuned instructions and examples — no model weights, just versioned program state.
+
+`dspy-gate` treats that JSON snapshot like a **build artifact**, not a random prompt string pasted into code.
+
+---
+
+### A Concrete Example: `incident_triage`
+Imagine an on-call bot that receives monitoring alerts like `"Checkout API returning 502 spike in us-east-1"` and runs a 2-step DSPy pipeline:
+1. **`classify_severity`:** Reads the alert and predicts a severity (`P1`, `P2`, `P3`, or `P4`).
+2. **`extract_service`:** Reads the alert *plus* the severity from Step 1 and outputs the affected service (`checkout-api`).
+
+Here is how `dspy-gate` helps in three everyday situations:
+
+1. **You change code, data, or model and open a PR (`dspy-gate check`):**
+   - `dspy-gate` runs your pipeline on a fixed set of labeled alerts (e.g., 20 held-out test cases).
+   - It compares every case against your pinned **baseline** (your last known-good version).
+   - It checks your budgets (minimum accuracy, maximum accuracy drop, p95 latency, and estimated cost per 1,000 requests).
+   - Suppose alert `inc-007` used to pass and now fails (`PASS -> FAIL`). Using **cascade attribution**, `dspy-gate` inspects Step 1 and Step 2 in order and tells you Step 1 wrongly predicted `P3` instead of `P1` — pinpointing the *earliest* failing step instead of making you guess.
+   - It prints a summary table in your terminal and writes a Markdown report for the PR comment, then exits `0` (pass), `1` (regression/budget violation), or `2` (config/runtime error) so GitHub Actions knows whether to block the PR.
+
+2. **You want to cut costs by switching to a cheaper model (`dspy-gate migrate`):**
+   - Say you want to move from an expensive frontier model to a cheaper or local model.
+   - `dspy-gate migrate --to <new-model>` gives you a clear 3-row side-by-side comparison (*illustrative numbers*):
+
+   | Stage | Accuracy | Cost / 1k Requests | What It Tells You |
+   | --- | ---: | ---: | --- |
+   | `Old Model (baseline)` | 86% | \$0.80 | Where you are today |
+   | `New Model (baseline prompt)` | 68% | \$0.10 | How badly accuracy drops if you just swap the model |
+   | `New Model (re-compiled)` | 85% | \$0.12 | How much accuracy DSPy recovers automatically (and your real savings) |
+
+   - You only switch your baseline when you're happy with the numbers.
+
+3. **You want reproducible, safe history (`dspy-gate compile`):**
+   - Every compile writes a brand-new, immutable folder named with a unique `compile_id` (e.g., `20261229_085000Z_bootstrap_openai-gpt-4o-mini_a1b2c3`) holding the saved DSPy state (`dspy_state.json`), metadata like model/git SHA/hashes (`manifest.json`), and per-example results (`eval_results.json`).
+   - Old baselines are never overwritten silently; you explicitly choose which snapshot becomes the official baseline with `--promote`.
+
+---
+
+### How the Pieces Work Together (High-Level Flow)
+```mermaid
+flowchart LR
+    DATA["Labeled dataset (dataset.jsonl)"] --> COMPILE["compile / migrate (tune with DSPy)"]
+    PIPE["Pipeline & metrics (pipeline.py, metrics.py)"] --> COMPILE
+    COMPILE --> ART["Immutable snapshot (artifacts/compile_id)"]
+    ART -- "--promote" --> BASE["Pinned baseline (baseline.json)"]
+    BASE --> CHECK["check (on every PR)"]
+    PIPE --> CHECK
+    DATA --> CHECK
+    CHECK --> OUT["PR Markdown diff + exit code 0 / 1 / 2"]
+```
+
+### Quick Glossary (Plain English)
+| Term | What It Means |
+| --- | --- |
+| **Baseline** | Your last trusted, known-good compiled snapshot that future changes are measured against. |
+| **`compile_id`** | Unique ID for one saved build snapshot (timestamp + optimizer + model + short hash). |
+| **Eval dataset** | Held-out test examples the optimizer never trained on, used to measure real-world quality fairly. |
+| **Deterministic metric** | A fast, rule-based check (exact match, regex, JSON schema) that scores answers without paying for an extra LLM call. You can also plug in an LLM-as-a-judge metric when rules aren't enough. |
+| **`accuracy` vs. `pass_rate`** | `accuracy` is the average score across all examples (allows partial credit, e.g., `0.5` if 1 of 2 steps succeeded). `pass_rate` is the fraction of examples that strictly passed (used to spot `PASS -> FAIL` flips). |
+| **p95 latency** | The response time that 95% of requests finish faster than — catches slow tail requests that an average hides. |
+| **Cascade attribution** | When an example fails overall, checking each pipeline step in execution order to flag the *first* step that went wrong. |
+| **Budget** | A hard guardrail in `gate.yaml` (e.g., `min_accuracy: 0.80`, `max_accuracy_drop: 0.03`, `max_p95_latency_ms: 2500`, `max_avg_cost_usd_per_1k: 0.50`). |
 
 ---
 
