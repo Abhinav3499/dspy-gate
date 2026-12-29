@@ -1,0 +1,203 @@
+import json
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from dspy_gate.cli import app
+from dspy_gate.models import EXIT_ERROR, EXIT_GATE_FAILED, EXIT_PASS
+from conftest import FakeLM, format_fields
+
+runner = CliRunner()
+
+
+def _scaffold_project(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    (tmp_path / "pipeline.py").write_text(
+        "import dspy\n"
+        "class TriageSig(dspy.Signature):\n"
+        "    alert_text: str = dspy.InputField()\n"
+        "    severity: str = dspy.OutputField()\n"
+        "class TriagePipeline(dspy.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.classify = dspy.Predict(TriageSig)\n"
+        "    def forward(self, alert_text: str):\n"
+        "        return self.classify(alert_text=alert_text)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "metrics.py").write_text(
+        "def score(gold, pred, trace=None):\n"
+        "    return 1.0 if gold.severity == pred.severity else 0.0\n"
+        "def check_sev(gold, pred):\n"
+        "    return 1.0 if gold.severity == pred.severity else 0.0\n",
+        encoding="utf-8",
+    )
+    rows = [
+        {"id": f"t{i}", "inputs": {"alert_text": f"train-{i}"}, "expected": {"severity": "P1"}, "split": "train"}
+        for i in range(4)
+    ] + [
+        {"id": f"e{i}", "inputs": {"alert_text": f"eval-{i}"}, "expected": {"severity": "P1"}, "split": "eval"}
+        for i in range(4)
+    ]
+    (tmp_path / "dataset.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    cfg_path = tmp_path / "gate.yaml"
+    cfg_path.write_text(
+        "project: cli-demo\n"
+        "pipeline: pipeline.py:TriagePipeline\n"
+        "dataset: dataset.jsonl\n"
+        "model:\n"
+        "  name: openai/gpt-4o\n"
+        "  input_cost_per_1m: 1.0\n"
+        "  output_cost_per_1m: 2.0\n"
+        "metrics:\n"
+        "  primary: metrics.py:score\n"
+        "  signatures:\n"
+        "    classify: metrics.py:check_sev\n"
+        "budgets:\n"
+        "  min_accuracy: 0.75\n"
+        "  max_accuracy_drop: 0.10\n"
+        "  max_avg_cost_usd_per_1k: 0.50\n",
+        encoding="utf-8",
+    )
+    return cfg_path, {r["inputs"]["alert_text"]: r["expected"]["severity"] for r in rows}
+
+
+def test_cli_init_and_force(tmp_path: Path) -> None:
+    first = runner.invoke(app, ["init", "--dir", str(tmp_path)])
+    assert first.exit_code == EXIT_PASS
+    assert (tmp_path / "gate.yaml").is_file()
+    assert (tmp_path / ".dspy_gate" / "artifacts").is_dir()
+
+    second = runner.invoke(app, ["init", "--dir", str(tmp_path)])
+    assert second.exit_code == EXIT_ERROR
+
+    forced = runner.invoke(app, ["init", "--dir", str(tmp_path), "--force"])
+    assert forced.exit_code == EXIT_PASS
+
+
+def test_cli_compile_check_pass_fail_and_reuse_eval(tmp_path: Path, monkeypatch) -> None:
+    cfg_path, _ = _scaffold_project(tmp_path)
+
+    good_lm = FakeLM(lambda _r, _t: format_fields(severity="P1"), model="openai/gpt-4o", input_tokens=100, output_tokens=50)
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda cfg, cache: good_lm)
+
+    comp = runner.invoke(app, ["compile", "--config", str(cfg_path), "--optimizer", "none", "--promote"])
+    assert comp.exit_code == EXIT_PASS, comp.output
+    baseline_id = json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"]
+
+    md_pass = tmp_path / "reports" / "pass.md"
+    ok = runner.invoke(app, ["check", "--config", str(cfg_path), "--markdown-out", str(md_pass)])
+    assert ok.exit_code == EXIT_PASS, ok.output
+    assert "PASS" in md_pass.read_text(encoding="utf-8")
+
+    # Inject regression: wrong severity on every eval alert -> exit code 1 (not swallowed to 2).
+    bad_lm = FakeLM(lambda _r, _t: format_fields(severity="P4"), model="openai/gpt-4o", input_tokens=100, output_tokens=50)
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda cfg, cache: bad_lm)
+    md_fail = tmp_path / "reports" / "fail.md"
+    regressed = runner.invoke(app, ["check", "--config", str(cfg_path), "--markdown-out", str(md_fail)])
+    assert regressed.exit_code == EXIT_GATE_FAILED, regressed.output
+    fail_text = md_fail.read_text(encoding="utf-8")
+    assert "FAIL" in fail_text and "PASS -> FAIL" in fail_text and "classify" in fail_text
+
+    reused = runner.invoke(
+        app,
+        ["check", "--config", str(cfg_path), "--candidate", baseline_id, "--reuse-eval"],
+    )
+    assert reused.exit_code == EXIT_PASS, reused.output
+
+
+def test_cli_flag_errors_and_uncaught_exception_exit_2(tmp_path: Path, monkeypatch) -> None:
+    cfg_path, _ = _scaffold_project(tmp_path)
+
+    res1 = runner.invoke(app, ["check", "--config", str(cfg_path), "--reuse-eval"])
+    assert res1.exit_code == EXIT_ERROR
+
+    res2 = runner.invoke(app, ["check", "--config", str(cfg_path), "--candidate", "a", "--uncompiled"])
+    assert res2.exit_code == EXIT_ERROR
+
+    monkeypatch.setattr("dspy_gate.cli.load_config", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+    res3 = runner.invoke(app, ["check", "--config", str(cfg_path)])
+    assert res3.exit_code == EXIT_ERROR
+
+
+def test_cli_migrate_3way_and_preflight_pricing_check(tmp_path: Path, monkeypatch) -> None:
+    cfg_path, _ = _scaffold_project(tmp_path)
+
+    def make_lm(model_cfg, _cache):
+        return FakeLM(lambda _r, _t: format_fields(severity="P1"), model=model_cfg.name, input_tokens=100, output_tokens=50)
+
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", make_lm)
+
+    assert runner.invoke(app, ["compile", "--config", str(cfg_path), "--optimizer", "none", "--promote"]).exit_code == EXIT_PASS
+
+    # --promote without target pricing under cost budget must fail fast with exit 2.
+    no_price = runner.invoke(app, ["migrate", "--config", str(cfg_path), "--to", "openai/gpt-4o-mini", "--promote"])
+    assert no_price.exit_code == EXIT_ERROR
+
+    md_mig = tmp_path / "mig.md"
+    mig = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--config",
+            str(cfg_path),
+            "--to",
+            "openai/gpt-4o-mini",
+            "--optimizer",
+            "none",
+            "--to-input-cost",
+            "0.15",
+            "--to-output-cost",
+            "0.60",
+            "--promote",
+            "--markdown-out",
+            str(md_mig),
+        ],
+    )
+    assert mig.exit_code == EXIT_PASS, mig.output
+    text = md_mig.read_text(encoding="utf-8")
+    assert "Old Model (baseline)" in text
+    assert "New Model (baseline prompt)" in text
+    assert "New Model (re-compiled)" in text
+    assert "Promoted:** yes" in text
+
+    # Budget-blocked --promote must exit 1 without updating baseline.json; --force-promote overrides.
+    prev_baseline = json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"]
+    monkeypatch.setattr(
+        "dspy_gate.cli.default_lm_factory",
+        lambda model_cfg, _cache: FakeLM(lambda _r, _t: format_fields(severity="P4"), model=model_cfg.name, input_tokens=100, output_tokens=50),
+    )
+    blocked = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--config",
+            str(cfg_path),
+            "--to",
+            "openai/gpt-4o-mini",
+            "--optimizer",
+            "none",
+            "--to-input-cost",
+            "0.15",
+            "--to-output-cost",
+            "0.60",
+            "--promote",
+        ],
+    )
+    assert blocked.exit_code == EXIT_GATE_FAILED, blocked.output
+    assert json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"] == prev_baseline
+
+    forced = runner.invoke(
+        app,
+        [
+            "migrate",
+            "--config",
+            str(cfg_path),
+            "--to",
+            "openai/gpt-4o-mini",
+            "--optimizer",
+            "none",
+            "--force-promote",
+        ],
+    )
+    assert forced.exit_code == EXIT_PASS, forced.output
+    assert json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"] != prev_baseline
