@@ -1,0 +1,150 @@
+from pathlib import Path
+
+import pytest
+
+from dspy_gate.config import GateConfig, load_config
+from dspy_gate.models import ConfigError
+
+
+def _write_yaml(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+VALID_BASE = """
+project: incident-triage
+pipeline: pipeline.py:IncidentTriagePipeline
+dataset: dataset.jsonl
+model:
+  name: openai/gpt-4o-mini
+  input_cost_per_1m: 0.15
+  output_cost_per_1m: 0.60
+metrics:
+  primary: metrics.py:overall_score
+  signatures:
+    classify_severity: metrics.py:check_severity
+budgets:
+  min_accuracy: 0.80
+  max_avg_cost_usd_per_1k: 0.50
+"""
+
+
+def test_load_valid_config_and_path_resolution(tmp_path: Path) -> None:
+    cfg_path = _write_yaml(tmp_path / "gate.yaml", VALID_BASE)
+    cfg = load_config(cfg_path)
+
+    assert cfg.project == "incident-triage"
+    assert cfg.base_dir == tmp_path.resolve()
+    assert cfg.resolve_path("dataset.jsonl") == (tmp_path / "dataset.jsonl").resolve()
+    assert cfg.baseline_pointer_path == (tmp_path / ".dspy_gate" / "baseline.json").resolve()
+    assert cfg.config_hash() == load_config(cfg_path).config_hash()
+
+
+def test_rejects_unknown_keys_and_non_finite_floats(tmp_path: Path) -> None:
+    typo_path = _write_yaml(tmp_path / "typo.yaml", VALID_BASE + "\nbudget:\n  min_accuracy: 0.5\n")
+    with pytest.raises(ConfigError):
+        load_config(typo_path)
+
+    inf_yaml = VALID_BASE.replace("min_accuracy: 0.80", "min_accuracy: .inf")
+    inf_path = _write_yaml(tmp_path / "inf.yaml", inf_yaml)
+    with pytest.raises(ConfigError):
+        load_config(inf_path)
+
+
+def test_requires_paired_pricing_and_pricing_for_cost_budget(tmp_path: Path) -> None:
+    unpaired = VALID_BASE.replace("  output_cost_per_1m: 0.60\n", "")
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "unpaired.yaml", unpaired))
+
+    no_price = VALID_BASE.replace("  input_cost_per_1m: 0.15\n  output_cost_per_1m: 0.60\n", "")
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "no_price.yaml", no_price))
+
+
+def test_dataset_mode_validation(tmp_path: Path) -> None:
+    both = VALID_BASE + "train_dataset: train.jsonl\neval_dataset: eval.jsonl\n"
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "both.yaml", both))
+
+    only_train = VALID_BASE.replace("dataset: dataset.jsonl", "train_dataset: train.jsonl")
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "only_train.yaml", only_train))
+
+
+def test_reflection_model_string_normalizes_and_baseline_id_validated(tmp_path: Path) -> None:
+    body = VALID_BASE + "optimizers:\n  reflection_model: openai/gpt-4o\nbaseline_id: valid_id-1.0\n"
+    cfg = load_config(_write_yaml(tmp_path / "cfg.yaml", body))
+    assert cfg.optimizers.reflection_model is not None
+    assert cfg.optimizers.reflection_model.name == "openai/gpt-4o"
+    assert cfg.optimizers.reflection_model.temperature is None
+
+    bad_id = VALID_BASE + "baseline_id: ../escape\n"
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "bad_id.yaml", bad_id))
+
+
+def test_reserved_base_dir_and_empty_yaml_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "empty.yaml", ""))
+
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "reserved.yaml", VALID_BASE + "base_dir: /tmp\n"))
+
+
+def test_duplicate_or_unknown_auto_candidates_rejected(tmp_path: Path) -> None:
+    dup = VALID_BASE + "optimizers:\n  auto_candidates: [bootstrap, bootstrap]\n"
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "dup.yaml", dup))
+
+    unknown = VALID_BASE + "optimizers:\n  auto_candidates: [magic]\n"
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "unknown.yaml", unknown))
+
+
+def test_config_hash_ignores_baseline_id_and_base_dir(tmp_path: Path) -> None:
+    cfg_a = load_config(_write_yaml(tmp_path / "a.yaml", VALID_BASE))
+    cfg_b = load_config(_write_yaml(tmp_path / "b.yaml", VALID_BASE + "baseline_id: run_1\n"))
+    assert isinstance(cfg_a, GateConfig)
+    assert cfg_a.config_hash() == cfg_b.config_hash()
+
+
+def test_blank_strings_invalid_utf8_and_missing_file_raise_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / "does_not_exist.yaml")
+
+    bad_utf8 = tmp_path / "binary.yaml"
+    bad_utf8.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ConfigError):
+        load_config(bad_utf8)
+
+    for needle, replacement in [
+        ("name: openai/gpt-4o-mini", "name: '   '"),
+        ("dataset: dataset.jsonl", "dataset: '   '"),
+        ("project: incident-triage", "project: '  '"),
+    ]:
+        bad_yaml = VALID_BASE.replace(needle, replacement)
+        with pytest.raises(ConfigError):
+            load_config(_write_yaml(tmp_path / "blank.yaml", bad_yaml))
+
+    bad_api_base = VALID_BASE.replace("name: openai/gpt-4o-mini", "name: local\n  api_base: '  '")
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "api_base.yaml", bad_api_base))
+
+
+def test_symbol_specs_are_stripped_and_model_compile_id_validated(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+    from dspy_gate.models import BaselinePointer, DatasetRecord, is_valid_compile_id
+
+    spaced = VALID_BASE.replace("pipeline.py:IncidentTriagePipeline", "' pipeline.py : IncidentTriagePipeline '")
+    cfg = load_config(_write_yaml(tmp_path / "spaced.yaml", spaced))
+    assert cfg.pipeline == "pipeline.py:IncidentTriagePipeline"
+
+    assert is_valid_compile_id("run_1-a.b")
+    assert not is_valid_compile_id("run_1\n")
+    assert not is_valid_compile_id("../bad")
+
+    with pytest.raises(ValidationError):
+        BaselinePointer(compile_id="../bad", promoted_at="2026-12-29T00:00:00Z")
+
+    with pytest.raises(ValidationError):
+        DatasetRecord(inputs={"a": float("nan")}, expected={"b": 1})
