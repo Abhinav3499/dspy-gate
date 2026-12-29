@@ -1,0 +1,29 @@
+project: incident-triage
+pipeline: pipeline.py:IncidentTriagePipeline
+dataset: dataset.jsonl
+
+model:
+  name: openai/gpt-4o-mini
+  temperature: 0.0
+  input_cost_per_1m: 0.15
+  output_cost_per_1m: 0.60
+
+metrics:
+  primary: metrics.py:overall_score
+  pass_threshold: 1.0
+  signatures:
+    classify_severity: metrics.py:check_severity
+    extract_service: metrics.py:check_service
+
+budgets:
+  min_accuracy: 0.80
+  max_accuracy_drop: 0.03
+  max_p95_latency_ms: 2500
+  max_avg_cost_usd_per_1k: 0.50
+
+execution:
+  use_cache: false
+  max_errors: 0
+
+artifacts_dir: .dspy_gate/artifacts
+baseline_id: null

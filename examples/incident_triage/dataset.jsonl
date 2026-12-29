@@ -1,0 +1,40 @@
+{"id": "inc-001", "inputs": {"alert_text": "Checkout API returning 502 spike affecting 100% of us-east-1 orders"}, "expected": {"severity": "P1", "service": "checkout-api"}, "split": "train"}
+{"id": "inc-002", "inputs": {"alert_text": "Payments gateway timeout for all Visa transactions in eu-west-1"}, "expected": {"severity": "P1", "service": "payments-gateway"}, "split": "train"}
+{"id": "inc-003", "inputs": {"alert_text": "Auth service outage preventing all customer logins globally"}, "expected": {"severity": "P1", "service": "auth-service"}, "split": "train"}
+{"id": "inc-004", "inputs": {"alert_text": "Primary billing db unreachable causing complete invoice failure"}, "expected": {"severity": "P1", "service": "billing-db"}, "split": "train"}
+{"id": "inc-005", "inputs": {"alert_text": "Order processor queue deadlocked with zero orders completed for 15m"}, "expected": {"severity": "P1", "service": "order-processor"}, "split": "train"}
+{"id": "inc-006", "inputs": {"alert_text": "Search API p95 latency elevated to 4.2s in ap-south-1"}, "expected": {"severity": "P2", "service": "search-api"}, "split": "train"}
+{"id": "inc-007", "inputs": {"alert_text": "Notification worker retry backlog above 25k delayed emails"}, "expected": {"severity": "P2", "service": "notification-worker"}, "split": "train"}
+{"id": "inc-008", "inputs": {"alert_text": "Inventory sync lagging 35 minutes behind warehouse events"}, "expected": {"severity": "P2", "service": "inventory-sync"}, "split": "train"}
+{"id": "inc-009", "inputs": {"alert_text": "Recommendations service returning fallback results for 20% of traffic"}, "expected": {"severity": "P2", "service": "recommendations-service"}, "split": "train"}
+{"id": "inc-010", "inputs": {"alert_text": "Cart service experiencing 8% error rate after canary rollout"}, "expected": {"severity": "P2", "service": "cart-service"}, "split": "train"}
+{"id": "inc-011", "inputs": {"alert_text": "Analytics ETL job finished 2 hours late with partial retries"}, "expected": {"severity": "P3", "service": "analytics-etl"}, "split": "train"}
+{"id": "inc-012", "inputs": {"alert_text": "PDF exporter intermittently failing on large custom reports"}, "expected": {"severity": "P3", "service": "pdf-exporter"}, "split": "train"}
+{"id": "inc-013", "inputs": {"alert_text": "Webhook dispatcher timing out for two low-volume partner endpoints"}, "expected": {"severity": "P3", "service": "webhook-dispatcher"}, "split": "train"}
+{"id": "inc-014", "inputs": {"alert_text": "Admin portal slow page load on audit log filter query"}, "expected": {"severity": "P3", "service": "admin-portal"}, "split": "train"}
+{"id": "inc-015", "inputs": {"alert_text": "Image resizer CPU at 82% on non-peak background queue"}, "expected": {"severity": "P3", "service": "image-resizer"}, "split": "train"}
+{"id": "inc-016", "inputs": {"alert_text": "Docs site typo flagged on API changelog page"}, "expected": {"severity": "P4", "service": "docs-site"}, "split": "train"}
+{"id": "inc-017", "inputs": {"alert_text": "Staging metrics collector disk usage crossed 70% warning"}, "expected": {"severity": "P4", "service": "metrics-collector"}, "split": "train"}
+{"id": "inc-018", "inputs": {"alert_text": "Feature flags minor CSS misalignment in dark mode"}, "expected": {"severity": "P4", "service": "feature-flags"}, "split": "train"}
+{"id": "inc-019", "inputs": {"alert_text": "Dev sandbox cache warmer skipped nightly run"}, "expected": {"severity": "P4", "service": "cache-warmer"}, "split": "train"}
+{"id": "inc-020", "inputs": {"alert_text": "Internal status bot posted duplicate morning summary message"}, "expected": {"severity": "P4", "service": "status-bot"}, "split": "train"}
+{"id": "inc-021", "inputs": {"alert_text": "Login API returning 503 for 100% of web and mobile users"}, "expected": {"severity": "P1", "service": "login-api"}, "split": "eval"}
+{"id": "inc-022", "inputs": {"alert_text": "Checkout API database connection pool exhausted in prod-eu"}, "expected": {"severity": "P1", "service": "checkout-api"}, "split": "eval"}
+{"id": "inc-023", "inputs": {"alert_text": "Payment ingest webhook down causing lost confirmations"}, "expected": {"severity": "P1", "service": "payment-ingest"}, "split": "eval"}
+{"id": "inc-024", "inputs": {"alert_text": "API gateway TLS certificate expired on public edge"}, "expected": {"severity": "P1", "service": "api-gateway"}, "split": "eval"}
+{"id": "inc-025", "inputs": {"alert_text": "Session store cluster down logging out all active users"}, "expected": {"severity": "P1", "service": "session-store"}, "split": "eval"}
+{"id": "inc-026", "inputs": {"alert_text": "Billing API 5xx error rate climbed to 12% in us-west-2"}, "expected": {"severity": "P2", "service": "billing-api"}, "split": "eval"}
+{"id": "inc-027", "inputs": {"alert_text": "Email relay experiencing 18 minute delivery delays globally"}, "expected": {"severity": "P2", "service": "email-relay"}, "split": "eval"}
+{"id": "inc-028", "inputs": {"alert_text": "Fraud scorer timeout fallback triggered for 15% of signups"}, "expected": {"severity": "P2", "service": "fraud-scorer"}, "split": "eval"}
+{"id": "inc-029", "inputs": {"alert_text": "Catalog indexer stalled on category updates for 40 minutes"}, "expected": {"severity": "P2", "service": "catalog-indexer"}, "split": "eval"}
+{"id": "inc-030", "inputs": {"alert_text": "Rate limiter rejecting burst traffic from enterprise tenant"}, "expected": {"severity": "P2", "service": "rate-limiter"}, "split": "eval"}
+{"id": "inc-031", "inputs": {"alert_text": "Report scheduler missed one hourly export for internal BI"}, "expected": {"severity": "P3", "service": "report-scheduler"}, "split": "eval"}
+{"id": "inc-032", "inputs": {"alert_text": "Audit exporter queue depth elevated on archive bucket"}, "expected": {"severity": "P3", "service": "audit-exporter"}, "split": "eval"}
+{"id": "inc-033", "inputs": {"alert_text": "Profile service returning stale avatar URLs after upload"}, "expected": {"severity": "P3", "service": "profile-service"}, "split": "eval"}
+{"id": "inc-034", "inputs": {"alert_text": "Invoice mailer retried 4 times for EU partner accounts"}, "expected": {"severity": "P3", "service": "invoice-mailer"}, "split": "eval"}
+{"id": "inc-035", "inputs": {"alert_text": "Log shipper memory warning on replica node 3"}, "expected": {"severity": "P3", "service": "log-shipper"}, "split": "eval"}
+{"id": "inc-036", "inputs": {"alert_text": "Help center broken link reported in FAQ footer"}, "expected": {"severity": "P4", "service": "help-center"}, "split": "eval"}
+{"id": "inc-037", "inputs": {"alert_text": "Marketing site banner font fallback triggered on Safari"}, "expected": {"severity": "P4", "service": "marketing-site"}, "split": "eval"}
+{"id": "inc-038", "inputs": {"alert_text": "CI notifier sent delayed Slack message for nightly lint"}, "expected": {"severity": "P4", "service": "ci-notifier"}, "split": "eval"}
+{"id": "inc-039", "inputs": {"alert_text": "Demo seeder left two expired test accounts in sandbox"}, "expected": {"severity": "P4", "service": "demo-seeder"}, "split": "eval"}
+{"id": "inc-040", "inputs": {"alert_text": "Usage dashboard tooltip truncates label on narrow screens"}, "expected": {"severity": "P4", "service": "usage-dashboard"}, "split": "eval"}
