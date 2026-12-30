@@ -160,6 +160,21 @@ class ArtifactStore:
         artifact_dir = self.artifact_path(compile_id)
         return _load_json_model(artifact_dir / EVAL_RESULTS_FILENAME, artifact_dir, EvalReport)
 
+    def load_state_dict(self, compile_id: str) -> dict[str, Any]:
+        artifact_dir = self.artifact_path(compile_id)
+        state_path = artifact_dir / STATE_FILENAME
+        try:
+            _ensure_regular_file(state_path, artifact_dir)
+            raw_text = state_path.read_text(encoding="utf-8")
+            data = json.loads(raw_text, parse_constant=_reject_json_constant)
+        except ArtifactError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ArtifactError(f"Failed reading artifact state '{state_path}': {exc}") from exc
+        if not isinstance(data, dict):
+            raise ArtifactError(f"Artifact state must contain a JSON object: {state_path}")
+        return data
+
     def load_module_state(
         self,
         module: dspy.Module,

@@ -77,7 +77,17 @@ Useful flags:
 - `--baseline <compile_id>` — compare against a specific baseline instead of `baseline.json`
 - `--candidate <compile_id> --reuse-eval` — diff two saved artifacts offline with zero LLM calls
 - `--uncompiled` — evaluate modified pipeline code/instructions before re-compiling
-- `--min-confidence 0.95` — gate regressions using paired bootstrap confidence (superseding raw `max_accuracy_drop`; also configurable via `budgets.min_confidence`)
+- `--min-confidence 0.95` — gate regressions using paired bootstrap confidence (superseding raw `max_accuracy_drop`; also configurable via `budgets.min_confidence` and honored by `migrate --promote`)
+- `--json-out report.json` — write machine-readable JSON output (also supported on `diff` and `migrate`)
+
+Shorthand to diff two saved artifacts offline with prompt/demo unified diffs:
+
+```bash
+dspy-gate diff <baseline_compile_id> <candidate_compile_id> \
+  --config examples/incident_triage/gate.yaml \
+  --markdown-out diff.md \
+  --json-out diff.json
+```
 
 ### 5. Migrate to a cheaper or local model (`migrate`)
 

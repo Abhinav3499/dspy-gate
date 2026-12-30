@@ -221,10 +221,18 @@ def _build_manifest(
     )
 
 
-def _write_markdown(path: Path, content: str) -> None:
+def _write_text(path: Path, content: str) -> None:
     resolved = path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
+
+
+def _resolve_budgets(config: GateConfig, min_confidence: float | None):
+    if min_confidence is None:
+        return config.budgets
+    if not 0.5 < min_confidence < 1.0:
+        raise ConfigError(f"--min-confidence must be between 0.5 and 1.0 (exclusive), got {min_confidence}.")
+    return config.budgets.model_copy(update={"min_confidence": min_confidence})
 
 
 def _print_optimizer_notes(opt_result: OptimizeResult) -> None:
@@ -377,26 +385,31 @@ def check(
     ),
     use_cache: bool | None = typer.Option(None, "--use-cache/--no-use-cache", help="Override execution.use_cache."),
     markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Write Markdown diff report to path."),
+    json_out: Path | None = typer.Option(None, "--json-out", help="Write JSON diff report to path."),
 ) -> None:
     def _action() -> int:
         if reuse_eval and candidate is None:
             raise ConfigError("--reuse-eval requires --candidate <compile_id>.")
         if candidate is not None and uncompiled:
             raise ConfigError("--candidate and --uncompiled are mutually exclusive.")
-        if min_confidence is not None and not 0.5 < min_confidence < 1.0:
-            raise ConfigError(f"--min-confidence must be between 0.5 and 1.0 (exclusive), got {min_confidence}.")
 
         config = load_config(config_path)
-        effective_budgets = (
-            config.budgets.model_copy(update={"min_confidence": min_confidence})
-            if min_confidence is not None
-            else config.budgets
-        )
+        effective_budgets = _resolve_budgets(config, min_confidence)
         store = _store_for(config)
         baseline_id = _resolve_baseline_id(store, config, baseline)
         cand_id = store.validate_compile_id(candidate) if candidate is not None else None
         baseline_report = store.load_eval_report(baseline_id) if baseline_id is not None else None
         baseline_model = baseline_report.model if baseline_report is not None else None
+        baseline_state = (
+            store.load_state_dict(baseline_id)
+            if baseline_id is not None and cand_id is not None
+            else None
+        )
+        candidate_state = (
+            store.load_state_dict(cand_id)
+            if baseline_id is not None and cand_id is not None
+            else None
+        )
 
         runtime_warnings: list[str] = []
         if cand_id is not None and reuse_eval:
@@ -454,11 +467,72 @@ def check(
             baseline_id=baseline_id,
             baseline_model=baseline_model,
             candidate_id=candidate_label,
+            baseline_state=baseline_state,
+            candidate_state=candidate_state,
             warnings=runtime_warnings,
         )
         render_diff_terminal(report, stdout_console)
         if markdown_out is not None:
-            _write_markdown(markdown_out, render_diff_markdown(report))
+            _write_text(markdown_out, render_diff_markdown(report))
+        if json_out is not None:
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
+
+        return EXIT_PASS if report.passed else EXIT_GATE_FAILED
+
+    _run_guarded(ctx, _action)
+
+
+@app.command("diff")
+def diff_artifacts(
+    ctx: typer.Context,
+    baseline_id: str = typer.Argument(..., help="Baseline compile_id."),
+    candidate_id: str = typer.Argument(..., help="Candidate compile_id."),
+    config_path: Path = typer.Option(Path("gate.yaml"), "--config", help="Path to gate.yaml."),
+    min_confidence: float | None = typer.Option(
+        None,
+        "--min-confidence",
+        help="Gate regressions on paired bootstrap confidence (e.g. 0.95).",
+    ),
+    show_prompts: bool = typer.Option(True, "--show-prompts/--no-show-prompts", help="Include prompt and demo diffs."),
+    markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Write Markdown diff report to path."),
+    json_out: Path | None = typer.Option(None, "--json-out", help="Write JSON diff report to path."),
+) -> None:
+    def _action() -> int:
+        config = load_config(config_path)
+        effective_budgets = _resolve_budgets(config, min_confidence)
+        store = _store_for(config)
+        safe_base = store.validate_compile_id(baseline_id)
+        safe_cand = store.validate_compile_id(candidate_id)
+
+        baseline_report = store.load_eval_report(safe_base)
+        candidate_report = store.load_eval_report(safe_cand)
+        baseline_state = store.load_state_dict(safe_base) if show_prompts else None
+        candidate_state = store.load_state_dict(safe_cand) if show_prompts else None
+
+        warnings: list[str] = []
+        if abs(candidate_report.pass_threshold - config.metrics.pass_threshold) > FLOAT_EPSILON:
+            warnings.append(
+                f"Candidate saved pass_threshold ({candidate_report.pass_threshold}) differs from "
+                f"gate.yaml ({config.metrics.pass_threshold})."
+            )
+
+        report = build_diff_report(
+            config.project,
+            candidate_report,
+            effective_budgets,
+            baseline_report=baseline_report,
+            baseline_id=safe_base,
+            baseline_model=baseline_report.model,
+            candidate_id=safe_cand,
+            baseline_state=baseline_state,
+            candidate_state=candidate_state,
+            warnings=warnings,
+        )
+        render_diff_terminal(report, stdout_console)
+        if markdown_out is not None:
+            _write_text(markdown_out, render_diff_markdown(report))
+        if json_out is not None:
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
 
         return EXIT_PASS if report.passed else EXIT_GATE_FAILED
 
@@ -482,6 +556,7 @@ def migrate(
     force_promote: bool = typer.Option(False, "--force-promote", help="Promote even if budgets fail or pricing is absent."),
     use_cache: bool | None = typer.Option(None, "--use-cache/--no-use-cache", help="Override execution.use_cache."),
     markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Write Markdown migration report to path."),
+    json_out: Path | None = typer.Option(None, "--json-out", help="Write JSON migration report to path."),
 ) -> None:
     def _action() -> int:
         if to_temperature is not None and to_no_temperature:
@@ -656,7 +731,9 @@ def migrate(
         )
         render_migration_terminal(report, stdout_console)
         if markdown_out is not None:
-            _write_markdown(markdown_out, render_migration_markdown(report))
+            _write_text(markdown_out, render_migration_markdown(report))
+        if json_out is not None:
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
 
         return EXIT_GATE_FAILED if blocked_by_budgets else EXIT_PASS
 

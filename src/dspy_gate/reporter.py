@@ -1,6 +1,9 @@
 from collections import Counter
+import difflib
+import json
 import math
 import random
+from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
@@ -19,6 +22,7 @@ from dspy_gate.models import (
     MigrationReport,
     MigrationRow,
     PairedStats,
+    StateDiff,
 )
 from dspy_gate.runner import evaluate_budgets
 from dspy_gate.utils import percentile
@@ -27,6 +31,7 @@ MAX_CELL_LEN = 200
 MAX_DISPLAY_FLIPS = 50
 MAX_MARKDOWN_IDS = 50
 MAX_MARKDOWN_CHARS = 60_000
+MAX_DIFF_CHARS = 4_000
 DEFAULT_CI_LEVEL = 0.95
 BOOTSTRAP_ITERATIONS = 2000
 BOOTSTRAP_SEED = 42
@@ -294,6 +299,99 @@ def apply_significance_gate(
     return updated_checks, warnings
 
 
+def _extract_predictors(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        name: entry
+        for name, entry in state.items()
+        if isinstance(entry, dict) and ("signature" in entry or "demos" in entry)
+    }
+
+
+def _extract_instructions(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return ""
+    sig = entry.get("signature")
+    if isinstance(sig, dict) and isinstance(sig.get("instructions"), str):
+        return sig["instructions"]
+    return ""
+
+
+def _extract_demos(entry: dict[str, Any] | None) -> list[Any]:
+    if not entry:
+        return []
+    demos = entry.get("demos")
+    return demos if isinstance(demos, list) else []
+
+
+def _unified_diff(before: str, after: str, from_label: str, to_label: str) -> str:
+    if before == after:
+        return ""
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=from_label,
+            tofile=to_label,
+            lineterm="",
+            n=2,
+        )
+    )
+    text = "\n".join(lines)
+    if len(text) > MAX_DIFF_CHARS:
+        cut = text.rfind("\n", 0, MAX_DIFF_CHARS - 32)
+        prefix = text[:cut] if cut > 0 else text[: MAX_DIFF_CHARS - 32]
+        return prefix + "\n... (diff truncated)"
+    return text
+
+
+def _md_fenced_diff(diff_text: str) -> str:
+    longest = 2
+    run = 0
+    for char in diff_text:
+        if char == "`":
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 0
+    fence = "`" * (longest + 1)
+    return f"{fence}diff\n{diff_text}\n{fence}"
+
+
+def compute_state_diffs(
+    baseline_state: dict[str, Any],
+    candidate_state: dict[str, Any],
+) -> list[StateDiff]:
+    base_preds = _extract_predictors(baseline_state)
+    cand_preds = _extract_predictors(candidate_state)
+    diffs: list[StateDiff] = []
+
+    for name in sorted(set(base_preds) | set(cand_preds)):
+        base_entry = base_preds.get(name)
+        cand_entry = cand_preds.get(name)
+
+        base_inst = _extract_instructions(base_entry)
+        cand_inst = _extract_instructions(cand_entry)
+        inst_diff = _unified_diff(base_inst, cand_inst, f"baseline:{name}", f"candidate:{name}")
+
+        base_demos = _extract_demos(base_entry)
+        cand_demos = _extract_demos(cand_entry)
+        base_demos_text = json.dumps(base_demos, indent=2, sort_keys=True, ensure_ascii=False)
+        cand_demos_text = json.dumps(cand_demos, indent=2, sort_keys=True, ensure_ascii=False)
+        demos_diff = _unified_diff(base_demos_text, cand_demos_text, f"baseline:{name}.demos", f"candidate:{name}.demos")
+
+        if inst_diff or demos_diff:
+            diffs.append(
+                StateDiff(
+                    predictor=name,
+                    instructions_diff=inst_diff,
+                    baseline_demo_count=len(base_demos),
+                    candidate_demo_count=len(cand_demos),
+                    demos_diff=demos_diff,
+                )
+            )
+    return diffs
+
+
 def build_diff_report(
     project: str,
     candidate_report: EvalReport,
@@ -303,6 +401,8 @@ def build_diff_report(
     baseline_id: str | None = None,
     baseline_model: str | None = None,
     candidate_id: str | None = None,
+    baseline_state: dict[str, Any] | None = None,
+    candidate_state: dict[str, Any] | None = None,
     warnings: list[str] | None = None,
 ) -> DiffReport:
     report_warnings = list(warnings or [])
@@ -313,8 +413,12 @@ def build_diff_report(
     added_ids: list[str] = []
     removed_ids: list[str] = []
     paired_stats: PairedStats | None = None
+    state_diffs: list[StateDiff] = []
     tolerance = budgets.max_accuracy_drop or 0.0
     ci_level = budgets.min_confidence if budgets.min_confidence is not None else DEFAULT_CI_LEVEL
+
+    if baseline_state is not None and candidate_state is not None:
+        state_diffs = compute_state_diffs(baseline_state, candidate_state)
 
     if baseline_report is not None:
         if baseline_report.dataset_hash != candidate_report.dataset_hash:
@@ -386,6 +490,7 @@ def build_diff_report(
         flips=flips,
         stage_failure_counts=stage_failure_counts,
         paired_stats=paired_stats,
+        state_diffs=state_diffs,
         added_example_ids=added_ids,
         removed_example_ids=removed_ids,
         warnings=report_warnings,
@@ -558,6 +663,24 @@ def render_diff_markdown(report: DiffReport) -> str:
             lines.append(f"- **Removed ({len(report.removed_example_ids)}):** {_format_id_list(report.removed_example_ids)}")
         lines.append("")
 
+    if report.state_diffs:
+        lines.append("### Prompt & Demo Changes")
+        lines.append("")
+        for diff in report.state_diffs:
+            lines.append(
+                f"<details><summary><code>{_md_cell(diff.predictor)}</code> "
+                f"(demos: {diff.baseline_demo_count} -&gt; {diff.candidate_demo_count})</summary>"
+            )
+            lines.append("")
+            if diff.instructions_diff:
+                lines.append(_md_fenced_diff(diff.instructions_diff))
+                lines.append("")
+            if diff.demos_diff:
+                lines.append(_md_fenced_diff(diff.demos_diff))
+                lines.append("")
+            lines.append("</details>")
+            lines.append("")
+
     return _truncate_markdown("\n".join(lines).rstrip() + "\n")
 
 
@@ -667,6 +790,17 @@ def render_diff_terminal(report: DiffReport, console: Console) -> None:
         remainder = len(report.flips) - MAX_DISPLAY_FLIPS
         if remainder > 0:
             console.print(f"...and {remainder} more flipped case(s).")
+
+    if report.state_diffs:
+        console.print(f"\n[bold]Prompt & Demo Changes ({len(report.state_diffs)})[/bold]")
+        for diff in report.state_diffs:
+            console.print(
+                f"  {escape(diff.predictor)} (demos: {diff.baseline_demo_count} -> {diff.candidate_demo_count})"
+            )
+            if diff.instructions_diff:
+                console.print(diff.instructions_diff, markup=False)
+            if diff.demos_diff:
+                console.print(diff.demos_diff, markup=False)
 
 
 def render_migration_terminal(report: MigrationReport, console: Console) -> None:

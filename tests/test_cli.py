@@ -241,3 +241,53 @@ def test_version_fallback_when_uninstalled() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_cli_diff_command_prompts_and_json_out(tmp_path: Path, monkeypatch) -> None:
+    cfg_path, _ = _scaffold_project(tmp_path)
+    good_lm = FakeLM(lambda _r, _t: format_fields(severity="P1"), model="openai/gpt-4o", input_tokens=100, output_tokens=50)
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda cfg, cache: good_lm)
+
+    assert runner.invoke(app, ["compile", "--config", str(cfg_path), "--optimizer", "none", "--promote"]).exit_code == EXIT_PASS
+    id1 = json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"]
+
+    bad_lm = FakeLM(lambda _r, _t: format_fields(severity="P4"), model="openai/gpt-4o", input_tokens=100, output_tokens=50)
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda cfg, cache: bad_lm)
+    assert runner.invoke(app, ["compile", "--config", str(cfg_path), "--optimizer", "none", "--promote"]).exit_code == EXIT_PASS
+    id2 = json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"]
+
+    # Mutate candidate instructions in saved state to verify prompt diff appears.
+    state_path = tmp_path / ".dspy_gate" / "artifacts" / id2 / "dspy_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["classify"]["signature"]["instructions"] = "Updated triage prompt."
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    # Diff must never construct an LM.
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("LM called")))
+
+    md_path = tmp_path / "diff.md"
+    json_path = tmp_path / "diff.json"
+    res = runner.invoke(
+        app,
+        ["diff", id1, id2, "--config", str(cfg_path), "--markdown-out", str(md_path), "--json-out", str(json_path)],
+    )
+    assert res.exit_code == EXIT_GATE_FAILED, res.output
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "### Prompt & Demo Changes" in md_text and "Updated triage prompt." in md_text
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["baseline_id"] == id1 and payload["candidate_id"] == id2
+    assert len(payload["state_diffs"]) == 1
+
+    same_res = runner.invoke(app, ["diff", id1, id1, "--config", str(cfg_path)])
+    assert same_res.exit_code == EXIT_PASS, same_res.output
+
+    bad_id_res = runner.invoke(app, ["diff", "../escape", id2, "--config", str(cfg_path)])
+    assert bad_id_res.exit_code == EXIT_ERROR
+
+    no_prompts_json = tmp_path / "diff_noprompts.json"
+    res2 = runner.invoke(
+        app,
+        ["diff", id1, id2, "--config", str(cfg_path), "--no-show-prompts", "--json-out", str(no_prompts_json)],
+    )
+    assert res2.exit_code == EXIT_GATE_FAILED
+    assert json.loads(no_prompts_json.read_text(encoding="utf-8"))["state_diffs"] == []

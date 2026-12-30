@@ -211,6 +211,14 @@ class PairedStats(BaseModel):
     significant_regression: bool
 
 
+class StateDiff(BaseModel):
+    predictor: str
+    instructions_diff: str = ""
+    baseline_demo_count: int = 0
+    candidate_demo_count: int = 0
+    demos_diff: str = ""
+
+
 class DiffReport(BaseModel):
     project: str
     baseline_id: str | None = None
@@ -223,6 +231,7 @@ class DiffReport(BaseModel):
     flips: list[FlippedCase]
     stage_failure_counts: dict[str, int]
     paired_stats: PairedStats | None = None
+    state_diffs: list[StateDiff] = Field(default_factory=list)
     added_example_ids: list[str] = Field(default_factory=list)
     removed_example_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

@@ -164,3 +164,26 @@ def test_rejects_symlinked_files_bad_schema_version_and_corrupt_promotion(tmp_pa
     (artifact_dir / "dspy_state.json").symlink_to(outside)
     with pytest.raises(ArtifactError, match="symlink"):
         store.load_module_state(_PipelineV1(), compile_id)
+
+
+def test_load_state_dict_happy_path_and_guards(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / ".dspy_gate" / "artifacts")
+    compile_id = "20261229_085000Z_bootstrap_mock_state1"
+    artifact_dir = store.artifacts_dir / compile_id
+    artifact_dir.mkdir(parents=True)
+
+    state_file = artifact_dir / "dspy_state.json"
+    state_file.write_text('{"classify": {"signature": {"instructions": "ok"}, "demos": []}}', encoding="utf-8")
+    assert store.load_state_dict(compile_id)["classify"]["signature"]["instructions"] == "ok"
+
+    for bad_body in ("[]", '{"a": NaN}', "{not json"):
+        state_file.write_text(bad_body, encoding="utf-8")
+        with pytest.raises(ArtifactError):
+            store.load_state_dict(compile_id)
+
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    state_file.unlink()
+    state_file.symlink_to(outside)
+    with pytest.raises(ArtifactError, match="symlink"):
+        store.load_state_dict(compile_id)

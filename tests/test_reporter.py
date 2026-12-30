@@ -280,3 +280,51 @@ def test_paired_significance_edge_cases() -> None:
     nan_cand = EvalReport(model="m", pass_threshold=0.5, dataset_hash="h", summary=_summary(0.0, total=1, passed=0), examples=[_example("c0", False, float("nan"))])
     with pytest.raises(EvaluationError):
         build_diff_report("demo", nan_cand, BudgetsConfig(min_confidence=0.95), baseline_report=const_base)
+
+
+def test_compute_state_diffs_and_rendering() -> None:
+    from dspy_gate.reporter import compute_state_diffs
+
+    base_state = {
+        "classify": {
+            "signature": {"instructions": "Classify alert [v1]."},
+            "demos": [],
+        },
+        "metadata": {"python": "3.12"},
+    }
+    cand_state = {
+        "classify": {
+            "signature": {"instructions": "Classify alert [v2].\n```note```"},
+            "demos": [{"alert": "db down", "severity": "P1"}],
+        },
+        "metadata": {"python": "3.13"},
+    }
+    diffs = compute_state_diffs(base_state, cand_state)
+    assert len(diffs) == 1
+    assert diffs[0].predictor == "classify"
+    assert diffs[0].baseline_demo_count == 0
+    assert diffs[0].candidate_demo_count == 1
+    assert "-Classify alert [v1]." in diffs[0].instructions_diff
+    assert "+Classify alert [v2]." in diffs[0].instructions_diff
+    assert '"severity": "P1"' in diffs[0].demos_diff
+
+    base_rep = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(1.0, total=1, passed=1), examples=[_example("e1", True, 1.0)])
+    report = build_diff_report("demo", base_rep, BudgetsConfig(), baseline_report=base_rep, baseline_state=base_state, candidate_state=cand_state)
+    md = render_diff_markdown(report)
+    assert "### Prompt & Demo Changes" in md
+    assert "````diff" in md
+    assert "(demos: 0 -&gt; 1)" in md
+
+    buf = StringIO()
+    render_diff_terminal(report, Console(file=buf, force_terminal=False))
+    out = buf.getvalue()
+    assert "Prompt & Demo Changes" in out and "[v2]" in out
+
+    # Identical state returns no diffs; long diffs truncate cleanly.
+    assert compute_state_diffs(base_state, base_state) == []
+    long_state = {
+        "classify": {"signature": {"instructions": "\n".join(f"line-{i} " + "x" * 60 for i in range(120))}, "demos": []}
+    }
+    truncated = compute_state_diffs(base_state, long_state)[0].instructions_diff
+    assert truncated.endswith("... (diff truncated)")
+    assert len(truncated) <= 4_000
