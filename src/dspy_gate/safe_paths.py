@@ -1,6 +1,6 @@
 import os
-from pathlib import Path
 import stat
+from pathlib import Path
 
 
 def supports_directory_descriptors() -> bool:

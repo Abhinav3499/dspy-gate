@@ -1,12 +1,13 @@
-from dataclasses import fields as dataclass_fields, is_dataclass
-from datetime import date, datetime, timezone
-from enum import Enum
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
+from dataclasses import fields as dataclass_fields
+from dataclasses import is_dataclass
+from datetime import date, datetime, timezone
+from enum import Enum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -219,7 +220,12 @@ def estimate_cost_per_1k(
     input_cost_per_1m: float | None,
     output_cost_per_1m: float | None,
 ) -> float | None:
-    if None in (avg_input_tokens, avg_output_tokens, input_cost_per_1m, output_cost_per_1m):
+    if (
+        avg_input_tokens is None
+        or avg_output_tokens is None
+        or input_cost_per_1m is None
+        or output_cost_per_1m is None
+    ):
         return None
     return (avg_input_tokens * input_cost_per_1m + avg_output_tokens * output_cost_per_1m) / 1000.0
 

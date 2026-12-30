@@ -1,10 +1,10 @@
-from collections.abc import Callable
 import time
+from collections.abc import Callable
 from typing import Any
 
 import dspy
-from dspy import lm15
 import pytest
+from dspy import lm15
 
 
 @pytest.fixture(autouse=True)

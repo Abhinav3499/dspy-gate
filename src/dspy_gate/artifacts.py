@@ -1,21 +1,28 @@
 import errno
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import dspy
 from pydantic import BaseModel, ValidationError
 
 from dspy_gate.models import (
+    SCHEMA_VERSION,
     ArtifactError,
     ArtifactManifest,
     BaselinePointer,
     EvalReport,
-    SCHEMA_VERSION,
     is_valid_compile_id,
 )
 from dspy_gate.safe_paths import (
@@ -390,6 +397,10 @@ class ArtifactStore:
         )
         return self.validate_compile_id(pointer.compile_id)
 
+    @property
+    def baseline_lock_path(self) -> Path:
+        return self.baseline_pointer_path.with_name(f"{self.baseline_pointer_path.name}.lock")
+
     def promote_baseline(self, compile_id: str, promoted_at: str | None = None) -> Path:
         target_dir = self.artifact_path(compile_id)
         _ensure_regular_file(target_dir / STATE_FILENAME, target_dir)
@@ -401,7 +412,30 @@ class ArtifactStore:
             promoted_at=promoted_at or utc_now_iso(),
         )
         try:
-            _write_model_atomic(self.baseline_pointer_path, pointer)
+            with _file_lock(self.baseline_lock_path):
+                _write_model_atomic(self.baseline_pointer_path, pointer)
         except OSError as exc:
             raise ArtifactError(f"Failed updating baseline pointer '{self.baseline_pointer_path}': {exc}") from exc
         return self.baseline_pointer_path
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    if lock_path.is_symlink():
+        raise ArtifactError(f"Lock file must not be a symlink: {lock_path}")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ArtifactError(f"Lock file must not be a symlink: {lock_path}") from exc
+        raise
+    with os.fdopen(fd, "a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

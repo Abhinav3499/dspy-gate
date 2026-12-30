@@ -1,11 +1,11 @@
+import math
 from collections import Counter
 from collections.abc import Callable
-import math
 from typing import Any
 
 import dspy
 
-from dspy_gate.models import EvaluationError, FLOAT_EPSILON, StageResult
+from dspy_gate.models import FLOAT_EPSILON, EvaluationError, StageResult
 from dspy_gate.utils import canonical_json, sha256_text, to_jsonable
 
 

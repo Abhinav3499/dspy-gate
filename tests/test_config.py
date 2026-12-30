@@ -174,6 +174,7 @@ def test_blank_strings_invalid_utf8_and_missing_file_raise_config_error(tmp_path
 
 def test_symbol_specs_are_stripped_and_model_compile_id_validated(tmp_path: Path) -> None:
     from pydantic import ValidationError
+
     from dspy_gate.models import BaselinePointer, DatasetRecord, is_valid_compile_id
 
     spaced = VALID_BASE.replace("pipeline.py:IncidentTriagePipeline", "' pipeline.py : IncidentTriagePipeline '")

@@ -1,16 +1,16 @@
+import time
 from pathlib import Path
 from threading import Lock
-import time
 
 import dspy
 import pytest
 
+from conftest import FakeLM, format_fields
 from dspy_gate.config import BudgetsConfig, ModelConfig, load_config
 from dspy_gate.loader import load_dataset_splits, load_metric, load_pipeline_factory
 from dspy_gate.models import DatasetRecord, EvaluationError, MetricsSummary
 from dspy_gate.runner import evaluate_budgets, evaluate_pipeline
 from dspy_gate.utils import compute_dataset_hash
-from conftest import FakeLM, format_fields
 
 
 def _incident_example_responder(overrides: dict[str, tuple[str, str]] | None = None):

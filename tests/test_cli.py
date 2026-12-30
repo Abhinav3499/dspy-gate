@@ -1,16 +1,16 @@
 import json
-from io import StringIO
-from pathlib import Path
 import subprocess
 import sys
+from io import StringIO
+from pathlib import Path
 
 from rich.console import Console
 from typer.testing import CliRunner
 
 import dspy_gate.cli as cli
-from dspy_gate.cli import app
-from dspy_gate.models import DiffReport, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_PASS, MetricsSummary
 from conftest import FakeLM, format_fields
+from dspy_gate.cli import app
+from dspy_gate.models import EXIT_ERROR, EXIT_GATE_FAILED, EXIT_PASS, DiffReport, MetricsSummary
 
 runner = CliRunner()
 

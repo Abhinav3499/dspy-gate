@@ -1,19 +1,19 @@
-from collections.abc import Callable
 import importlib.metadata
 import io
 import json
-from pathlib import Path
 import platform
 import sys
 import traceback
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+import typer
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
-import typer
 
 try:
     from click.exceptions import Exit as _ClickExit
@@ -34,16 +34,16 @@ from dspy_gate.loader import (
     select_eval_subset,
 )
 from dspy_gate.models import (
-    ArtifactError,
-    ArtifactManifest,
-    ConfigError,
-    DspyGateError,
     EXIT_ERROR,
     EXIT_GATE_FAILED,
     EXIT_PASS,
-    DiffReport,
-    EvalReport,
     FLOAT_EPSILON,
+    ArtifactError,
+    ArtifactManifest,
+    ConfigError,
+    DiffReport,
+    DspyGateError,
+    EvalReport,
 )
 from dspy_gate.optimizers import OptimizeContext, OptimizeResult, run_optimizer
 from dspy_gate.reporter import (
@@ -234,7 +234,8 @@ def _build_reflection_lm(
             raise ConfigError(f"Invalid --reflection-model: {exc}") from exc
         return default_lm_factory(refl_cfg, use_cache), refl_cfg.name
     if config.optimizers.reflection_model is not None:
-        refl_cfg = config.optimizers.reflection_model
+        raw_refl = config.optimizers.reflection_model
+        refl_cfg = ModelConfig(name=raw_refl, temperature=None) if isinstance(raw_refl, str) else raw_refl
         return default_lm_factory(refl_cfg, use_cache), refl_cfg.name
     return None, None
 
@@ -292,8 +293,15 @@ def _build_manifest(
     )
 
 
-def _write_text(path: Path, content: str) -> None:
+def _write_text(path: Path, content: str, allowed_roots: tuple[Path, ...] = ()) -> None:
+    if path.is_symlink():
+        raise ConfigError(f"Output path must not be a symlink: {path}")
     resolved = path.resolve()
+    if allowed_roots:
+        roots = [root.resolve() for root in allowed_roots]
+        if not any(resolved.is_relative_to(root) for root in roots):
+            allowed = ", ".join(str(root) for root in roots)
+            raise ConfigError(f"Output path '{path}' escapes allowed directories ({allowed})")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
 
@@ -602,9 +610,9 @@ def check(
         )
         _render_diff_terminal(report)
         if markdown_out is not None:
-            _write_text(markdown_out, render_diff_markdown(report))
+            _write_text(markdown_out, render_diff_markdown(report), (config.base_dir, Path.cwd()))
         if json_out is not None:
-            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n", (config.base_dir, Path.cwd()))
 
         return EXIT_PASS if report.passed else EXIT_GATE_FAILED
 
@@ -659,9 +667,9 @@ def diff_artifacts(
         )
         _render_diff_terminal(report)
         if markdown_out is not None:
-            _write_text(markdown_out, render_diff_markdown(report))
+            _write_text(markdown_out, render_diff_markdown(report), (config.base_dir, Path.cwd()))
         if json_out is not None:
-            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n", (config.base_dir, Path.cwd()))
 
         return EXIT_PASS if report.passed else EXIT_GATE_FAILED
 
@@ -862,9 +870,9 @@ def migrate(
         )
         render_migration_terminal(report, stdout_console)
         if markdown_out is not None:
-            _write_text(markdown_out, render_migration_markdown(report))
+            _write_text(markdown_out, render_migration_markdown(report), (config.base_dir, Path.cwd()))
         if json_out is not None:
-            _write_text(json_out, report.model_dump_json(indent=2) + "\n")
+            _write_text(json_out, report.model_dump_json(indent=2) + "\n", (config.base_dir, Path.cwd()))
 
         return EXIT_GATE_FAILED if blocked_by_budgets else EXIT_PASS
 

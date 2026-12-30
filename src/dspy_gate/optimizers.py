@@ -1,6 +1,6 @@
+import importlib.util
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-import importlib.util
 from typing import Any, Protocol
 
 import dspy
@@ -14,11 +14,11 @@ from dspy_gate.attribution import (
 from dspy_gate.config import GateConfig, ModelConfig
 from dspy_gate.loader import record_to_example, split_train_val
 from dspy_gate.models import (
+    FLOAT_EPSILON,
     ConfigError,
     DatasetRecord,
     DatasetSplits,
     EvaluationError,
-    FLOAT_EPSILON,
     MetricsSummary,
     OptimizerUnavailableError,
 )

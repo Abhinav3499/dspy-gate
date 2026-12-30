@@ -226,6 +226,7 @@ def test_load_jsonl_preserves_unicode_line_separators(tmp_path: Path) -> None:
 
 def test_select_eval_subset_and_tags_validation() -> None:
     from pydantic import ValidationError
+
     from dspy_gate.loader import select_eval_subset
     from dspy_gate.models import DatasetRecord
 

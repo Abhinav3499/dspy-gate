@@ -1,8 +1,8 @@
 from io import StringIO
 from pathlib import Path
 
-from rich.console import Console
 import pytest
+from rich.console import Console
 
 from dspy_gate.config import BudgetsConfig
 from dspy_gate.models import BudgetCheckResult, EvalReport, ExampleResult, MetricsSummary

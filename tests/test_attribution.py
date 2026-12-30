@@ -78,7 +78,8 @@ def test_build_gepa_feedback_metric_unwraps_pred_trace_and_keeps_primary_score()
         ),
         "extract_service": lambda g, p: 1.0 if g.service == p.service else 0.0,
     }
-    primary = lambda g, p, trace=None: 0.5
+    def primary(g, p, trace=None):
+        return 0.5
     gepa_fn = build_gepa_feedback_metric(primary, stage_metrics, names, pass_threshold=1.0)
 
     pred_trace = [(module.classify_severity.predict, {}, dspy.Prediction(severity="P3"))]
@@ -103,7 +104,8 @@ def test_gepa_feedback_handles_deepcopied_module_via_unique_signature_map() -> N
         "classify_severity": lambda g, p: 1.0 if g.severity == p.severity else 0.0,
         "extract_service": lambda g, p: 1.0 if g.service == p.service else 0.0,
     }
-    primary = lambda g, p, t=None: dspy.Prediction(score=0.5, feedback="half right")
+    def primary(g, p, t=None):
+        return dspy.Prediction(score=0.5, feedback="half right")
 
     gepa_fn = build_gepa_feedback_metric(
         primary,

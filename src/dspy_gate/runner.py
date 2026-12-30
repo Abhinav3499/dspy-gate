@@ -1,7 +1,7 @@
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-import time
 from typing import Any
 
 import dspy
@@ -15,12 +15,12 @@ from dspy_gate.attribution import (
 from dspy_gate.config import BudgetsConfig, ModelConfig
 from dspy_gate.loader import record_to_example
 from dspy_gate.models import (
+    FLOAT_EPSILON,
     BudgetCheckResult,
     DatasetRecord,
     EvalReport,
     EvaluationError,
     ExampleResult,
-    FLOAT_EPSILON,
     MetricsSummary,
 )
 from dspy_gate.utils import (
@@ -75,12 +75,14 @@ def summarize_examples(
     p50_ms = percentile(ok_latencies, 50.0)
     p95_ms = percentile(ok_latencies, 95.0)
 
-    usage_rows = [
-        item for item in results if item.input_tokens is not None and item.output_tokens is not None
+    usage_pairs = [
+        (item.input_tokens, item.output_tokens)
+        for item in results
+        if item.input_tokens is not None and item.output_tokens is not None
     ]
-    usage_coverage = len(usage_rows) / total if total else 0.0
-    avg_input = sum(item.input_tokens for item in usage_rows) / len(usage_rows) if usage_rows else None
-    avg_output = sum(item.output_tokens for item in usage_rows) / len(usage_rows) if usage_rows else None
+    usage_coverage = len(usage_pairs) / total if total else 0.0
+    avg_input = sum(inp for inp, _ in usage_pairs) / len(usage_pairs) if usage_pairs else None
+    avg_output = sum(out for _, out in usage_pairs) / len(usage_pairs) if usage_pairs else None
     est_cost = estimate_cost_per_1k(
         avg_input,
         avg_output,
@@ -211,10 +213,10 @@ def _ordered_evaluations(
     with ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="dspy-gate-eval") as executor:
         try:
             for _ in range(max_concurrency):
-                record = next(record_iter, None)
-                if record is None:
+                initial_record = next(record_iter, None)
+                if initial_record is None:
                     break
-                pending.append((record, executor.submit(evaluate, record)))
+                pending.append((initial_record, executor.submit(evaluate, initial_record)))
 
             while pending:
                 record, future = pending.popleft()
@@ -272,7 +274,7 @@ def evaluate_pipeline(
         max_concurrency,
     )
     try:
-        for completed, (record, (result, usage_warning)) in enumerate(
+        for completed, (_record, (result, usage_warning)) in enumerate(
             zip(records, evaluations, strict=True),
             start=1,
         ):

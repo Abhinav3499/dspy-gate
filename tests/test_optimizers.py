@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import dspy
 import pytest
 
+from conftest import FakeLM, format_fields
 from dspy_gate.config import load_config
 from dspy_gate.models import (
     ConfigError,
@@ -13,13 +14,12 @@ from dspy_gate.models import (
     OptimizerUnavailableError,
 )
 from dspy_gate.optimizers import (
+    OPTIMIZER_REGISTRY,
     GepaOptimizer,
     MiproV2Optimizer,
-    OPTIMIZER_REGISTRY,
     OptimizeContext,
     run_optimizer,
 )
-from conftest import FakeLM, format_fields
 
 
 class _EchoPipeline(dspy.Module):

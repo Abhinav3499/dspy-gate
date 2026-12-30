@@ -1,8 +1,8 @@
-from collections import Counter
 import difflib
 import json
 import math
 import random
+from collections import Counter
 from typing import Any
 
 from rich.console import Console
@@ -11,12 +11,12 @@ from rich.table import Table
 
 from dspy_gate.config import BudgetsConfig
 from dspy_gate.models import (
+    FLOAT_EPSILON,
     BudgetCheckResult,
     DiffReport,
     EvalReport,
     EvaluationError,
     ExampleResult,
-    FLOAT_EPSILON,
     FlippedCase,
     MetricsSummary,
     MigrationReport,
@@ -490,21 +490,27 @@ def build_diff_report(
             if base_item.passed == cand_item.passed:
                 continue
             if base_item.passed and not cand_item.passed:
-                direction = "PASS -> FAIL"
-                failing_item = cand_item
-            else:
-                direction = "FAIL -> PASS"
-                failing_item = base_item
-            flips.append(
-                FlippedCase(
-                    example_id=example_id,
-                    direction=direction,
-                    baseline_score=base_item.score,
-                    candidate_score=cand_item.score,
-                    first_failure_stage=failing_item.first_failure_stage,
-                    note=_failure_note(failing_item),
+                flips.append(
+                    FlippedCase(
+                        example_id=example_id,
+                        direction="PASS -> FAIL",
+                        baseline_score=base_item.score,
+                        candidate_score=cand_item.score,
+                        first_failure_stage=cand_item.first_failure_stage,
+                        note=_failure_note(cand_item),
+                    )
                 )
-            )
+            else:
+                flips.append(
+                    FlippedCase(
+                        example_id=example_id,
+                        direction="FAIL -> PASS",
+                        baseline_score=base_item.score,
+                        candidate_score=cand_item.score,
+                        first_failure_stage=base_item.first_failure_stage,
+                        note=_failure_note(base_item),
+                    )
+                )
 
         flips.sort(key=lambda item: (0 if item.direction == "PASS -> FAIL" else 1, item.example_id))
 
@@ -594,8 +600,9 @@ def build_migration_report(
     base_cost = baseline_summary.est_cost_per_1k_usd
     new_cost = recompiled_summary.est_cost_per_1k_usd
     if base_cost is not None and new_cost is not None:
-        savings_usd: float | None = base_cost - new_cost
-        savings_pct: float | None = (savings_usd / base_cost) * 100.0 if base_cost > FLOAT_EPSILON else None
+        raw_savings = base_cost - new_cost
+        savings_usd: float | None = raw_savings
+        savings_pct: float | None = (raw_savings / base_cost) * 100.0 if base_cost > FLOAT_EPSILON else None
     else:
         savings_usd = None
         savings_pct = None
