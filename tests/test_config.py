@@ -40,6 +40,35 @@ def test_load_valid_config_and_path_resolution(tmp_path: Path) -> None:
     assert cfg.config_hash() == load_config(cfg_path).config_hash()
 
 
+def test_output_paths_must_stay_inside_config_directory(tmp_path: Path) -> None:
+    cfg = load_config(_write_yaml(tmp_path / "gate.yaml", VALID_BASE))
+    assert cfg.resolve_output_path(".dspy_gate/artifacts") == (
+        tmp_path / ".dspy_gate" / "artifacts"
+    ).resolve()
+
+    with pytest.raises(ConfigError, match="within config directory"):
+        cfg.resolve_output_path("../outside")
+
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    link = tmp_path / "linked-artifacts"
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ConfigError, match="must not be a symlink"):
+        cfg.resolve_output_path("linked-artifacts")
+    with pytest.raises(ConfigError, match="within config directory"):
+        cfg.resolve_output_path("linked-artifacts/artifacts")
+
+    pointer = tmp_path / "baseline.json"
+    pointer.symlink_to(outside / "baseline.json")
+    with pytest.raises(ConfigError, match="must not be a symlink"):
+        cfg.resolve_output_path("baseline.json")
+
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    with pytest.raises(ConfigError, match="must not be a symlink"):
+        cfg.resolve_output_path("loop")
+
+
 def test_rejects_unknown_keys_and_non_finite_floats(tmp_path: Path) -> None:
     typo_path = _write_yaml(tmp_path / "typo.yaml", VALID_BASE + "\nbudget:\n  min_accuracy: 0.5\n")
     with pytest.raises(ConfigError):
@@ -49,6 +78,18 @@ def test_rejects_unknown_keys_and_non_finite_floats(tmp_path: Path) -> None:
     inf_path = _write_yaml(tmp_path / "inf.yaml", inf_yaml)
     with pytest.raises(ConfigError):
         load_config(inf_path)
+
+
+def test_execution_concurrency_defaults_to_sequential_and_must_be_positive(tmp_path: Path) -> None:
+    cfg = load_config(_write_yaml(tmp_path / "default.yaml", VALID_BASE))
+    assert cfg.execution.max_concurrency == 1
+
+    parallel = VALID_BASE + "execution:\n  max_concurrency: 3\n"
+    assert load_config(_write_yaml(tmp_path / "parallel.yaml", parallel)).execution.max_concurrency == 3
+
+    invalid = VALID_BASE + "execution:\n  max_concurrency: 0\n"
+    with pytest.raises(ConfigError):
+        load_config(_write_yaml(tmp_path / "invalid.yaml", invalid))
 
 
 def test_requires_paired_pricing_and_pricing_for_cost_budget(tmp_path: Path) -> None:

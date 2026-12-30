@@ -14,6 +14,7 @@ from dspy_gate.loader import (
     split_train_val,
 )
 from dspy_gate.models import LoadError, OptimizerUnavailableError
+from dspy_gate.safe_paths import read_file_beneath, supports_directory_descriptors
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
@@ -108,6 +109,23 @@ def test_split_train_val_disjoint_and_min_size() -> None:
         split_train_val(records[:2], seed=42)
 
 
+def test_split_train_val_properties_across_sizes_and_seeds() -> None:
+    from dspy_gate.models import DatasetRecord
+
+    for size in (3, 4, 7, 12, 31):
+        records = [
+            DatasetRecord(id=f"record-{i}", inputs={"value": i}, expected={"answer": i})
+            for i in range(size)
+        ]
+        for seed in (0, 17, 42):
+            train, val = split_train_val(records, seed)
+            train_ids = {record.id for record in train}
+            val_ids = {record.id for record in val}
+            assert train_ids.isdisjoint(val_ids)
+            assert train_ids | val_ids == {record.id for record in records}
+            assert (train, val) == split_train_val(records, seed)
+
+
 def test_dynamic_loader_loads_pipeline_and_reloads_on_edit(tmp_path: Path) -> None:
     pipeline_file = tmp_path / "pipeline.py"
     pipeline_file.write_text(
@@ -153,6 +171,45 @@ def test_dynamic_loader_loads_pipeline_and_reloads_on_edit(tmp_path: Path) -> No
         load_pipeline_factory("bad.py:NotModule", tmp_path)
     with pytest.raises(LoadError, match="instance"):
         load_pipeline_factory("bad.py:INSTANCE", tmp_path)
+
+
+def test_dynamic_loader_rejects_files_outside_config_directory(tmp_path: Path) -> None:
+    outside_file = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    outside_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    with pytest.raises(LoadError, match="within config directory"):
+        load_metric(f"{outside_file}:VALUE", tmp_path)
+
+    link = tmp_path / "external.py"
+    link.symlink_to(outside_file)
+    with pytest.raises(LoadError, match="within config directory"):
+        load_metric("external.py:VALUE", tmp_path)
+
+    loop = tmp_path / "loop.py"
+    loop.symlink_to(loop)
+    with pytest.raises(LoadError, match="Could not resolve Python file"):
+        load_metric("loop.py:VALUE", tmp_path)
+
+
+def test_descriptor_read_rejects_parent_symlink_added_after_resolution(tmp_path: Path) -> None:
+    if not supports_directory_descriptors():
+        pytest.skip("directory-descriptor file access is unavailable")
+
+    base_dir = tmp_path / "project"
+    source_dir = base_dir / "code"
+    source_dir.mkdir(parents=True)
+    source_path = source_dir / "metrics.py"
+    source_path.write_text("VALUE = 1\n", encoding="utf-8")
+    resolved_path = source_path.resolve()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "metrics.py").write_text("VALUE = 2\n", encoding="utf-8")
+    source_dir.rename(base_dir / "original-code")
+    source_dir.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        read_file_beneath(base_dir, resolved_path)
 
 
 def test_load_jsonl_preserves_unicode_line_separators(tmp_path: Path) -> None:

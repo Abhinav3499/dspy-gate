@@ -161,21 +161,45 @@ def compute_pipeline_fingerprint(module: Any) -> str:
     predictors = []
     for name, predictor in module.named_predictors():
         signature = predictor.signature
+        fields = {}
+        for direction, signature_fields in (
+            ("inputs", signature.input_fields),
+            ("outputs", signature.output_fields),
+        ):
+            fields[direction] = [
+                {
+                    "name": field_name,
+                    "type": _annotation_label(field.annotation),
+                    "description": getattr(field, "description", None)
+                    or (field.json_schema_extra or {}).get("desc"),
+                    "prefix": (field.json_schema_extra or {}).get("prefix"),
+                }
+                for field_name, field in signature_fields.items()
+            ]
         predictors.append(
             {
                 "name": name,
                 "instructions": signature.instructions,
-                "inputs": list(signature.input_fields.keys()),
-                "outputs": list(signature.output_fields.keys()),
+                **fields,
             }
         )
     predictors.sort(key=lambda item: item["name"])
     return sha256_text(canonical_json(predictors))
 
 
+def _annotation_label(annotation: Any) -> str:
+    if getattr(annotation, "__args__", None):
+        return str(annotation)
+    module = getattr(annotation, "__module__", None)
+    name = getattr(annotation, "__qualname__", None)
+    if module and name:
+        return f"{module}.{name}"
+    return str(annotation)
+
+
 def _serialize_records(records: list[DatasetRecord]) -> list[dict[str, Any]]:
     return [
-        {"id": record.id, "inputs": record.inputs, "expected": record.expected}
+        {"id": record.id, "inputs": record.inputs, "expected": record.expected, "tags": record.tags}
         for record in records
     ]
 

@@ -1,4 +1,6 @@
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import time
 from typing import Any
 
@@ -109,6 +111,122 @@ def _summarize_results(results: list[ExampleResult], model_cfg: ModelConfig) -> 
     )
 
 
+def _evaluate_record(
+    module: dspy.Module,
+    record: DatasetRecord,
+    primary_metric: Callable[..., Any],
+    stage_metrics: dict[str, Callable[..., Any]],
+    model_cfg: ModelConfig,
+    predictor_names: dict[int, str],
+    pass_threshold: float,
+    active_lm: Any,
+) -> tuple[ExampleResult, str | None]:
+    example = record_to_example(record)
+    trace: list[Any] = []
+    started = time.perf_counter()
+    try:
+        with dspy.context(lm=active_lm, track_usage=True, trace=trace):
+            prediction = module(**example.inputs())
+    except EvaluationError:
+        raise
+    except Exception as exc:
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        error_text = f"{type(exc).__name__}: {exc}"[:500]
+        partial_stages = evaluate_stages(example, trace, predictor_names, {}, pass_threshold)
+        return (
+            ExampleResult(
+                example_id=record.id or "",
+                passed=False,
+                score=0.0,
+                latency_ms=latency_ms,
+                error=error_text,
+                inputs=record.inputs,
+                expected=record.expected,
+                predicted={},
+                stage_results=partial_stages,
+                first_failure_stage=None,
+                tags=list(record.tags),
+            ),
+            None,
+        )
+
+    latency_ms = (time.perf_counter() - started) * 1000.0
+    usage_warning = _check_usage_model_warning(prediction, model_cfg.name)
+    input_tokens, output_tokens = extract_token_usage(prediction)
+    score, feedback = normalize_metric_output(primary_metric(example, prediction, trace))
+    stage_results = evaluate_stages(example, trace, predictor_names, stage_metrics, pass_threshold)
+    passed = score + FLOAT_EPSILON >= pass_threshold
+    first_failure = None if passed else find_first_failure_stage(stage_results)
+
+    return (
+        ExampleResult(
+            example_id=record.id or "",
+            passed=passed,
+            score=score,
+            latency_ms=latency_ms,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            feedback=feedback,
+            inputs=record.inputs,
+            expected=record.expected,
+            predicted=_serialize_prediction(prediction),
+            stage_results=stage_results,
+            first_failure_stage=first_failure,
+            tags=list(record.tags),
+        ),
+        usage_warning,
+    )
+
+
+def _ordered_evaluations(
+    module: dspy.Module,
+    records: list[DatasetRecord],
+    primary_metric: Callable[..., Any],
+    stage_metrics: dict[str, Callable[..., Any]],
+    model_cfg: ModelConfig,
+    predictor_names: dict[int, str],
+    pass_threshold: float,
+    active_lm: Any,
+    max_concurrency: int,
+):
+    def evaluate(record: DatasetRecord) -> tuple[ExampleResult, str | None]:
+        return _evaluate_record(
+            module,
+            record,
+            primary_metric,
+            stage_metrics,
+            model_cfg,
+            predictor_names,
+            pass_threshold,
+            active_lm,
+        )
+
+    if max_concurrency == 1:
+        for record in records:
+            yield evaluate(record)
+        return
+
+    record_iter = iter(records)
+    pending: deque[tuple[DatasetRecord, Future[tuple[ExampleResult, str | None]]]] = deque()
+    with ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="dspy-gate-eval") as executor:
+        try:
+            for _ in range(max_concurrency):
+                record = next(record_iter, None)
+                if record is None:
+                    break
+                pending.append((record, executor.submit(evaluate, record)))
+
+            while pending:
+                record, future = pending.popleft()
+                yield future.result()
+                next_record = next(record_iter, None)
+                if next_record is not None:
+                    pending.append((next_record, executor.submit(evaluate, next_record)))
+        finally:
+            for _, future in pending:
+                future.cancel()
+
+
 def evaluate_pipeline(
     module: dspy.Module,
     records: list[DatasetRecord],
@@ -120,6 +238,8 @@ def evaluate_pipeline(
     pass_threshold: float = 1.0,
     use_cache: bool = False,
     max_errors: int = 0,
+    max_concurrency: int = 1,
+    progress_callback: Callable[[int, int], None] | None = None,
     lm_factory: LmFactory = default_lm_factory,
     lm: Any | None = None,
 ) -> tuple[EvalReport, list[str]]:
@@ -127,6 +247,8 @@ def evaluate_pipeline(
         raise EvaluationError("Evaluation dataset is empty.")
     if not 0.0 <= pass_threshold <= 1.0:
         raise EvaluationError(f"pass_threshold must be between 0.0 and 1.0, got {pass_threshold}")
+    if max_concurrency < 1:
+        raise EvaluationError(f"max_concurrency must be at least 1, got {max_concurrency}")
 
     warnings: list[str] = []
     active_lm = lm if lm is not None else lm_factory(model_cfg, use_cache)
@@ -138,75 +260,38 @@ def evaluate_pipeline(
     error_count = 0
     seen_usage_warning = False
 
-    for record in records:
-        example_id = record.id or ""
-        example = record_to_example(record)
-        trace: list[Any] = []
-        started = time.perf_counter()
-        try:
-            with dspy.context(lm=active_lm, track_usage=True, trace=trace):
-                prediction = module(**example.inputs())
-        except EvaluationError:
-            raise
-        except Exception as exc:
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            error_count += 1
-            error_text = f"{type(exc).__name__}: {exc}"[:500]
-            # Record partial stage outputs without scoring them since the pipeline did not finish.
-            partial_stages = evaluate_stages(example, trace, predictor_names, {}, pass_threshold)
-            results.append(
-                ExampleResult(
-                    example_id=example_id,
-                    passed=False,
-                    score=0.0,
-                    latency_ms=latency_ms,
-                    error=error_text,
-                    inputs=record.inputs,
-                    expected=record.expected,
-                    predicted={},
-                    stage_results=partial_stages,
-                    first_failure_stage=None,
-                    tags=list(record.tags),
-                )
-            )
-            if error_count > max_errors:
-                raise EvaluationError(
-                    f"Evaluation failed on {error_count} example(s) (max_errors={max_errors}); "
-                    f"last error on '{example_id}': {error_text[:300]}"
-                ) from exc
-            continue
-
-        latency_ms = (time.perf_counter() - started) * 1000.0
-
-        if not seen_usage_warning:
-            usage_warning = _check_usage_model_warning(prediction, model_cfg.name)
-            if usage_warning is not None:
+    evaluations = _ordered_evaluations(
+        module,
+        records,
+        primary_metric,
+        stage_metrics,
+        model_cfg,
+        predictor_names,
+        pass_threshold,
+        active_lm,
+        max_concurrency,
+    )
+    try:
+        for completed, (record, (result, usage_warning)) in enumerate(
+            zip(records, evaluations, strict=True),
+            start=1,
+        ):
+            results.append(result)
+            if result.error is not None:
+                error_count += 1
+                if error_count > max_errors:
+                    raise EvaluationError(
+                        f"Evaluation failed on {error_count} example(s) (max_errors={max_errors}); "
+                        f"last error on '{result.example_id}': {result.error[:300]}"
+                    )
+            elif not seen_usage_warning and usage_warning is not None:
                 warnings.append(usage_warning)
                 seen_usage_warning = True
 
-        input_tokens, output_tokens = extract_token_usage(prediction)
-        score, feedback = normalize_metric_output(primary_metric(example, prediction, trace))
-        stage_results = evaluate_stages(example, trace, predictor_names, stage_metrics, pass_threshold)
-        passed = score + FLOAT_EPSILON >= pass_threshold
-        first_failure = None if passed else find_first_failure_stage(stage_results)
-
-        results.append(
-            ExampleResult(
-                example_id=example_id,
-                passed=passed,
-                score=score,
-                latency_ms=latency_ms,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                feedback=feedback,
-                inputs=record.inputs,
-                expected=record.expected,
-                predicted=_serialize_prediction(prediction),
-                stage_results=stage_results,
-                first_failure_stage=first_failure,
-                tags=list(record.tags),
-            )
-        )
+            if progress_callback is not None:
+                progress_callback(completed, len(records))
+    finally:
+        evaluations.close()
 
     report = EvalReport(
         model=model_cfg.name,

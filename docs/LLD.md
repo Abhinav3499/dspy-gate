@@ -143,6 +143,7 @@ budgets:
 execution:
   use_cache: false
   max_errors: 0
+  max_concurrency: 1
 
 artifacts_dir: .dspy_gate/artifacts
 baseline_file: null          # Defaults to <artifacts_dir>/../baseline.json
@@ -178,7 +179,7 @@ baseline_id: null            # Optional pinned compile_id (overrides baseline.js
   - `max_labeled_demos: int = 4` (`>= 0`)
   - `auto_level: Literal["light", "medium", "heavy"] = "light"`
   - `auto_weights: AutoWeightsConfig = Field(default_factory=AutoWeightsConfig)`
-- `ExecutionConfig`: `use_cache: bool = False`, `max_errors: int = 0` (`>= 0`).
+- `ExecutionConfig`: `use_cache: bool = False`, `max_errors: int = 0` (`>= 0`), `max_concurrency: int = 1` (`>= 1`; parallel evaluation is opt-in).
 - `GateConfig`:
   - Required fields: `project: str` (non-empty after strip), `pipeline: str` (valid `target:symbol`), `metrics: MetricsConfig`, `model: ModelConfig`.
   - Optional fields with defaults: `dataset: str | None = None`, `train_dataset: str | None = None`, `eval_dataset: str | None = None`, `split: SplitConfig = Field(default_factory=SplitConfig)`, `optimizers: OptimizersConfig = Field(default_factory=OptimizersConfig)`, `budgets: BudgetsConfig = Field(default_factory=BudgetsConfig)`, `execution: ExecutionConfig = Field(default_factory=ExecutionConfig)`, `artifacts_dir: str = ".dspy_gate/artifacts"`, `baseline_file: str | None = None`, `baseline_id: str | None = None`.
@@ -189,7 +190,8 @@ baseline_id: null            # Optional pinned compile_id (overrides baseline.js
     3. If `baseline_id is not None`, validate against `COMPILE_ID_PATTERN` (raises `ConfigError` on invalid ID).
 - Helper methods/properties:
   - `resolve_path(raw: str) -> Path`: `(self.base_dir / raw).resolve()` if relative, else `Path(raw).resolve()`.
-  - `baseline_pointer_path -> Path`: `self.resolve_path(self.baseline_file)` if set, else `self.resolve_path(self.artifacts_dir).parent / "baseline.json"`.
+  - `resolve_output_path(raw: str) -> Path`: resolves output paths under `base_dir`; rejects escapes and symlink output paths.
+  - `baseline_pointer_path -> Path`: resolves a configured `baseline_file` as an output path, or defaults to the sibling `baseline.json` under `base_dir`.
   - `config_hash() -> str`: computed with stdlib `hashlib.sha256(json.dumps(self.model_dump(mode="json", exclude={"base_dir", "baseline_id"}), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()` (no import from `utils.py`, keeping `config -> models` strictly acyclic).
 - Function `load_config(path: Path) -> GateConfig`:
   - Raises `ConfigError` if file missing, unreadable, empty, non-mapping YAML, contains `base_dir`, or fails Pydantic validation.
@@ -233,6 +235,7 @@ def split_train_val(trainset: list[DatasetRecord], seed: int) -> tuple[list[Data
 ```
 
 Rules:
+0. Parse each JSONL line as it is read instead of retaining a second in-memory list of raw lines.
 1. If `config.train_dataset` and `config.eval_dataset` are set:
    - Load both files. Reject any row whose `split` is set to a conflicting value (`"eval"` in `train_dataset`, or `"train"`/`"val"` in `eval_dataset`).
    - Rows with `split == "val"` inside `train_dataset` go to `val`; remaining rows in `train_dataset` go to `train`; all rows in `eval_dataset` go to `eval`.
@@ -427,14 +430,12 @@ class ArtifactStore:
     def promote_baseline(self, compile_id: str, promoted_at: str | None = None) -> Path: ...
 ```
 Details:
-- `artifacts_dir` is resolved in `__init__` and created lazily on write (`mkdir(parents=True, exist_ok=True)`). When `baseline_pointer_path` is `None`, it defaults to `self.artifacts_dir.parent / "baseline.json"`.
+- `artifacts_dir` and `baseline_pointer_path` are checked for symlink components. On POSIX, descriptor-relative operations with no-follow flags anchor artifact and baseline writes; other platforms use repeated path checks. When `baseline_pointer_path` is `None`, it defaults to `self.artifacts_dir.parent / "baseline.json"`.
 - `validate_compile_id`: enforces `COMPILE_ID_PATTERN.fullmatch(compile_id)` (defined in `models.py`), rejects `"."` and `".."`, verifies target path is not a symlink and `resolved.parent == self.artifacts_dir`.
 - `save_artifact`:
   - Reject if `target_dir.exists() or target_dir.is_symlink()` (`ArtifactError`, immutable).
-  - Stage in `self.artifacts_dir / f".tmp_{uuid4().hex}"`.
-  - Wrap `module.save(str(tmp_dir / "dspy_state.json"), save_program=False)` errors in `ArtifactError`.
-  - Serialize `manifest.json` and `eval_results.json` with `json.dumps(..., indent=2, allow_nan=False) + "\n"`.
-  - Move via `os.replace(tmp_dir, target_dir)` after re-checking `not (target_dir.exists() or target_dir.is_symlink())` (wrap `OSError` in `ArtifactError`). Clean up `tmp_dir` in `except BaseException`.
+  - Stage state and metadata in a unique directory, then rename it into place relative to the open artifacts directory on POSIX.
+  - Wrap module-save and filesystem errors in `ArtifactError`; clean up staging data on failure.
 - `load_manifest` / `load_eval_report`: validate JSON, check `schema_version == SCHEMA_VERSION`, and verify `manifest.compile_id == compile_id` (else `ArtifactError`).
 - `load_module_state`:
   - If `expected_fingerprint` is supplied and differs from `manifest.pipeline_fingerprint`, raise `ArtifactError` explaining the pipeline signature/instruction changed and recommending `check --uncompiled` or `compile` + `check --candidate <id>`.
@@ -557,6 +558,7 @@ def evaluate_pipeline(
     pass_threshold: float = 1.0,
     use_cache: bool = False,
     max_errors: int = 0,
+    max_concurrency: int = 1,
     lm_factory: LmFactory = default_lm_factory,
     lm: Any | None = None,
 ) -> tuple[EvalReport, list[str]]: ...  # (report, runtime_warnings)
@@ -572,6 +574,8 @@ def evaluate_budgets(
 
 Execution rules:
 - If `len(records) == 0`, raise `EvaluationError("Evaluation dataset is empty.")`.
+- Keep at most `max_concurrency` evaluations in flight, emit results in input order, and report interactive CLI progress. The default (`1`) preserves sequential behavior.
+- Parallel mode is opt-in: the pipeline module, LM, and metric callables must be safe for concurrent calls. When `max_errors` is exceeded, queued futures are canceled; already-running calls are allowed to finish before the error returns.
 - `active_lm = lm if lm is not None else lm_factory(model_cfg, use_cache)`. If caller supplies `lm` with `getattr(lm, "cache", False) is True` and `use_cache is False`, append a warning to `runtime_warnings`.
 - For each `record`:
   1. Convert via `record_to_example(record)`.
@@ -749,7 +753,9 @@ Diff & formatting rules:
 ## 11. CLI Interface (`cli.py`)
 
 Global behavior:
-- Top-level Typer callback supports `--verbose` (prints traceback on unexpected errors).
+- Top-level Typer callback supports `--verbose` (prints traceback on unexpected errors), `--quiet` (suppresses routine stdout and warnings while keeping errors visible), `--no-color`, and `--json-logs` (JSON Lines for warnings and errors on stderr).
+- Interactive evaluation progress is shown on stderr; JSON logging disables progress output so log lines stay machine-readable.
+- Terminal report tables use compact columns on narrow consoles.
 - Command execution wrapper catches `DspyGateError` and fallback `Exception`, **explicitly re-raising `_EXIT_EXCEPTIONS` first** (`typer.Exit`, plus `click.exceptions.Exit` when `click` is installed; Typer 0.30+ no longer depends on `click`) so `EXIT_GATE_FAILED` = `1` is never swallowed into `2`, prints concise sanitized error via Rich to `stderr`, and exits `EXIT_ERROR` (`2`).
 - `warn_unmatched_stage_metrics` prints warnings to `stderr` in `compile`, `check`, and `migrate`.
 - Tri-state cache option: `--use-cache / --no-use-cache` (default `None`, falling back to `config.execution.use_cache`); applies to `reflection_lm` construction as well.

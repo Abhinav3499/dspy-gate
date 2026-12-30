@@ -1,4 +1,5 @@
 from io import StringIO
+from pathlib import Path
 
 from rich.console import Console
 import pytest
@@ -100,6 +101,33 @@ def test_build_diff_report_flips_ids_warnings_and_escaping() -> None:
     buf = StringIO()
     render_diff_terminal(report, Console(file=buf, force_terminal=False))
     assert "FAIL" in buf.getvalue()
+
+
+def test_diff_report_markdown_snapshot() -> None:
+    baseline = EvalReport(
+        model="model-a",
+        pass_threshold=1.0,
+        dataset_hash="hash",
+        summary=_summary(1.0, total=1, passed=1),
+        examples=[_example("ex-1", True, 1.0)],
+    )
+    candidate = EvalReport(
+        model="model-b",
+        pass_threshold=1.0,
+        dataset_hash="hash",
+        summary=_summary(0.0, total=1, passed=0),
+        examples=[_example("ex-1", False, 0.0, stage="classify", note="wrong label")],
+    )
+    report = build_diff_report(
+        "demo",
+        candidate,
+        BudgetsConfig(min_accuracy=0.5, max_accuracy_drop=0.1),
+        baseline_report=baseline,
+        baseline_id="base-1",
+        candidate_id="candidate-1",
+    )
+    snapshot = Path(__file__).parent / "snapshots" / "diff-report.md"
+    assert render_diff_markdown(report) == snapshot.read_text(encoding="utf-8")
 
 
 def test_markdown_caps_flips_and_truncates_total_length(monkeypatch) -> None:
@@ -320,6 +348,10 @@ def test_compute_state_diffs_and_rendering() -> None:
     out = buf.getvalue()
     assert "Prompt & Demo Changes" in out and "[v2]" in out
 
+    narrow_buf = StringIO()
+    render_diff_terminal(report, Console(file=narrow_buf, width=60, force_terminal=False))
+    assert "Baseline -> Candidate" in narrow_buf.getvalue()
+
     # Identical state returns no diffs; long diffs truncate cleanly.
     assert compute_state_diffs(base_state, base_state) == []
     long_state = {
@@ -364,3 +396,5 @@ def test_slice_metrics_tag_budgets_and_slice_eval_report() -> None:
     assert [e.example_id for e in sliced.examples] == ["e1", "e3"]
     assert sliced.summary.accuracy == pytest.approx(1.0)
     assert sliced.summary.est_cost_per_1k_usd == pytest.approx(0.20)
+    tagged_slice = slice_eval_report(cand, {"e1", "e3"}, tag="p1")
+    assert [item.example_id for item in tagged_slice.examples] == ["e1"]

@@ -397,10 +397,15 @@ def slice_eval_report(
     report: EvalReport,
     example_ids: set[str],
     *,
+    tag: str | None = None,
     input_cost_per_1m: float | None = None,
     output_cost_per_1m: float | None = None,
 ) -> EvalReport:
-    filtered = [item for item in report.examples if item.example_id in example_ids]
+    filtered = [
+        item
+        for item in report.examples
+        if item.example_id in example_ids and (tag is None or tag in item.tags)
+    ]
     summary = summarize_examples(
         filtered,
         input_cost_per_1m=input_cost_per_1m,
@@ -805,47 +810,72 @@ def render_migration_markdown(report: MigrationReport) -> str:
     return _truncate_markdown("\n".join(lines).rstrip() + "\n")
 
 
-def render_diff_terminal(report: DiffReport, console: Console) -> None:
+def render_diff_terminal(
+    report: DiffReport,
+    console: Console,
+    *,
+    include_warnings: bool = True,
+) -> None:
     status_style = "bold green" if report.passed else "bold red"
     status_text = "PASS" if report.passed else "FAIL"
     console.print(
         f"dspy-gate [{status_style}]{status_text}[/{status_style}] — "
         f"project={escape(report.project)} candidate={escape(report.candidate_id or 'workspace')}"
     )
-    for warning in report.warnings:
-        console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
+    if include_warnings:
+        for warning in report.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
 
     base = report.baseline_summary
     cand = report.candidate_summary
-    metrics = Table(title="Summary Metrics")
+    compact = console.width < 80
+    metrics = Table(title="Summary Metrics", expand=compact)
     metrics.add_column("Metric")
-    metrics.add_column("Baseline", justify="right")
-    metrics.add_column("Candidate", justify="right")
-    metrics.add_column("Delta", justify="right")
-    metrics.add_row(
-        "Accuracy",
-        _fmt_float(base.accuracy if base else None),
-        _fmt_float(cand.accuracy),
-        _fmt_delta(base.accuracy if base else None, cand.accuracy),
-    )
-    metrics.add_row(
-        "Pass Rate",
-        _fmt_float(base.pass_rate if base else None),
-        _fmt_float(cand.pass_rate),
-        _fmt_delta(base.pass_rate if base else None, cand.pass_rate),
-    )
-    metrics.add_row(
-        "P95 Latency (ms)",
-        _fmt_float(base.p95_latency_ms if base else None, 1),
-        _fmt_float(cand.p95_latency_ms, 1),
-        _fmt_delta(base.p95_latency_ms if base else None, cand.p95_latency_ms, 1),
-    )
-    metrics.add_row(
-        "Cost / 1k",
-        _fmt_cost(base.est_cost_per_1k_usd if base else None),
-        _fmt_cost(cand.est_cost_per_1k_usd),
-        _fmt_cost_delta(base.est_cost_per_1k_usd if base else None, cand.est_cost_per_1k_usd),
-    )
+    if compact:
+        metrics.add_column("Baseline -> Candidate", overflow="fold")
+        for label, baseline_value, candidate_value in (
+            ("Accuracy", _fmt_float(base.accuracy if base else None), _fmt_float(cand.accuracy)),
+            ("Pass Rate", _fmt_float(base.pass_rate if base else None), _fmt_float(cand.pass_rate)),
+            (
+                "P95 Latency",
+                _fmt_float(base.p95_latency_ms if base else None, 1),
+                _fmt_float(cand.p95_latency_ms, 1),
+            ),
+            (
+                "Cost / 1k",
+                _fmt_cost(base.est_cost_per_1k_usd if base else None),
+                _fmt_cost(cand.est_cost_per_1k_usd),
+            ),
+        ):
+            metrics.add_row(label, f"{baseline_value} -> {candidate_value}")
+    else:
+        metrics.add_column("Baseline", justify="right")
+        metrics.add_column("Candidate", justify="right")
+        metrics.add_column("Delta", justify="right")
+        metrics.add_row(
+            "Accuracy",
+            _fmt_float(base.accuracy if base else None),
+            _fmt_float(cand.accuracy),
+            _fmt_delta(base.accuracy if base else None, cand.accuracy),
+        )
+        metrics.add_row(
+            "Pass Rate",
+            _fmt_float(base.pass_rate if base else None),
+            _fmt_float(cand.pass_rate),
+            _fmt_delta(base.pass_rate if base else None, cand.pass_rate),
+        )
+        metrics.add_row(
+            "P95 Latency (ms)",
+            _fmt_float(base.p95_latency_ms if base else None, 1),
+            _fmt_float(cand.p95_latency_ms, 1),
+            _fmt_delta(base.p95_latency_ms if base else None, cand.p95_latency_ms, 1),
+        )
+        metrics.add_row(
+            "Cost / 1k",
+            _fmt_cost(base.est_cost_per_1k_usd if base else None),
+            _fmt_cost(cand.est_cost_per_1k_usd),
+            _fmt_cost_delta(base.est_cost_per_1k_usd if base else None, cand.est_cost_per_1k_usd),
+        )
     console.print(metrics)
 
     _render_budget_checks_terminal(report.budget_checks, console)
@@ -860,26 +890,50 @@ def render_diff_terminal(report: DiffReport, console: Console) -> None:
         )
 
     if report.slice_summaries:
-        slice_table = Table(title="Slice Metrics (by Tag)")
+        slice_table = Table(title="Slice Metrics (by Tag)", expand=compact)
         slice_table.add_column("Tag")
-        slice_table.add_column("Count", justify="right")
-        slice_table.add_column("Accuracy", justify="right")
-        slice_table.add_column("Pass Rate", justify="right")
+        if compact:
+            slice_table.add_column("Count / Accuracy / Pass Rate", overflow="fold")
+        else:
+            slice_table.add_column("Count", justify="right")
+            slice_table.add_column("Accuracy", justify="right")
+            slice_table.add_column("Pass Rate", justify="right")
         for sl in report.slice_summaries:
-            slice_table.add_row(escape(sl.tag), str(sl.total_examples), f"{sl.accuracy:.4f}", f"{sl.pass_rate:.4f}")
+            if compact:
+                slice_table.add_row(
+                    escape(sl.tag),
+                    f"{sl.total_examples} / {sl.accuracy:.4f} / {sl.pass_rate:.4f}",
+                )
+            else:
+                slice_table.add_row(
+                    escape(sl.tag),
+                    str(sl.total_examples),
+                    f"{sl.accuracy:.4f}",
+                    f"{sl.pass_rate:.4f}",
+                )
         console.print(slice_table)
 
     if report.flips:
-        flips_table = Table(title=f"Flipped Cases ({len(report.flips)})")
-        flips_table.add_column("ID")
-        flips_table.add_column("Change")
-        flips_table.add_column("First Failure")
+        flips_table = Table(title=f"Flipped Cases ({len(report.flips)})", expand=compact)
+        if compact:
+            flips_table.add_column("Case", overflow="fold")
+            flips_table.add_column("First Failure", overflow="fold")
+        else:
+            flips_table.add_column("ID")
+            flips_table.add_column("Change")
+            flips_table.add_column("First Failure")
         for flip in report.flips[:MAX_DISPLAY_FLIPS]:
-            flips_table.add_row(
-                escape(flip.example_id),
-                escape(flip.direction),
-                escape(flip.first_failure_stage or "N/A"),
-            )
+            if compact:
+                flips_table.add_row(
+                    f"{escape(flip.example_id)} ({escape(flip.direction)})",
+                    escape(flip.first_failure_stage or "N/A"),
+                )
+            else:
+                flips_table.add_row(
+                    escape(flip.example_id),
+                    escape(flip.direction),
+                    escape(flip.first_failure_stage or "N/A"),
+                )
         console.print(flips_table)
         remainder = len(report.flips) - MAX_DISPLAY_FLIPS
         if remainder > 0:
@@ -898,23 +952,36 @@ def render_diff_terminal(report: DiffReport, console: Console) -> None:
 
 
 def render_migration_terminal(report: MigrationReport, console: Console) -> None:
-    table = Table(title=f"Model Migration -> {escape(report.target_model)}")
-    table.add_column("Stage")
-    table.add_column("Model")
-    table.add_column("Accuracy", justify="right")
-    table.add_column("Pass Rate", justify="right")
-    table.add_column("P95 (ms)", justify="right")
-    table.add_column("Cost / 1k", justify="right")
+    compact = console.width < 100
+    table = Table(title=f"Model Migration -> {escape(report.target_model)}", expand=compact)
+    if compact:
+        table.add_column("Stage / Model", overflow="fold")
+        table.add_column("Accuracy / Pass", justify="right")
+        table.add_column("P95 / Cost", justify="right")
+    else:
+        table.add_column("Stage")
+        table.add_column("Model")
+        table.add_column("Accuracy", justify="right")
+        table.add_column("Pass Rate", justify="right")
+        table.add_column("P95 (ms)", justify="right")
+        table.add_column("Cost / 1k", justify="right")
     for row in report.rows:
         s = row.summary
-        table.add_row(
-            escape(row.label),
-            escape(row.model),
-            _fmt_float(s.accuracy),
-            _fmt_float(s.pass_rate),
-            _fmt_float(s.p95_latency_ms, 1),
-            _fmt_cost(s.est_cost_per_1k_usd),
-        )
+        if compact:
+            table.add_row(
+                f"{escape(row.label)}\n{escape(row.model)}",
+                f"{_fmt_float(s.accuracy)} / {_fmt_float(s.pass_rate)}",
+                f"{_fmt_float(s.p95_latency_ms, 1)} / {_fmt_cost(s.est_cost_per_1k_usd)}",
+            )
+        else:
+            table.add_row(
+                escape(row.label),
+                escape(row.model),
+                _fmt_float(s.accuracy),
+                _fmt_float(s.pass_rate),
+                _fmt_float(s.p95_latency_ms, 1),
+                _fmt_cost(s.est_cost_per_1k_usd),
+            )
     console.print(table)
     _render_budget_checks_terminal(report.budget_checks, console)
     recovery_label = f"{report.recovery_pct:.1f}%" if report.recovery_pct is not None else "N/A"

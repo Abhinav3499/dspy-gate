@@ -130,6 +130,60 @@ def test_rejects_traversal_symlinks_incomplete_promote_and_corrupt_pointer(tmp_p
         store.get_baseline_id()
 
 
+def test_artifact_store_rejects_symlinked_output_paths(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    artifacts_link = tmp_path / "artifacts-link"
+    artifacts_link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ArtifactError, match="must not contain symlinks"):
+        ArtifactStore(artifacts_link)
+
+    nested_artifacts = artifacts_link / "artifacts"
+    with pytest.raises(ArtifactError, match="must not contain symlinks"):
+        ArtifactStore(nested_artifacts)
+
+    pointer_target = outside / "baseline.json"
+    pointer_link = tmp_path / "baseline-link.json"
+    pointer_link.symlink_to(pointer_target)
+    with pytest.raises(ArtifactError, match="Baseline pointer path must not contain symlinks"):
+        ArtifactStore(tmp_path / "artifacts", pointer_link)
+
+
+def test_artifact_write_rejects_parent_symlink_added_after_store_creation(tmp_path: Path) -> None:
+    root = tmp_path / "output"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    store = ArtifactStore(root / "artifacts")
+
+    root.rename(tmp_path / "original-output")
+    root.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ArtifactError, match="artifact staging directory"):
+        store.save_artifact(_PipelineV1(), _manifest("race_case", "fp"), _report())
+    assert not (outside / "artifacts").exists()
+
+
+def test_artifact_read_rejects_parent_symlink_added_after_store_creation(tmp_path: Path) -> None:
+    root = tmp_path / "output"
+    root.mkdir()
+    store = ArtifactStore(root / "artifacts")
+    compile_id = "read_race"
+    state_path = store.artifact_path(compile_id) / "dspy_state.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text("{}", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    external_state = outside / "artifacts" / compile_id / "dspy_state.json"
+    external_state.parent.mkdir(parents=True)
+    external_state.write_text('{"outside": true}', encoding="utf-8")
+    root.rename(tmp_path / "original-output")
+    root.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ArtifactError, match="symlink"):
+        store.load_state_dict(compile_id)
+
+
 def test_save_artifact_cleans_temp_dir_on_failure(tmp_path: Path) -> None:
     class _BrokenModule(dspy.Module):
         def save(self, path: str, save_program: bool = False, modules_to_serialize=None) -> None:

@@ -1,13 +1,17 @@
 from collections.abc import Callable
 import importlib.metadata
+import io
+import json
 from pathlib import Path
 import platform
+import sys
 import traceback
 from typing import Any
 
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 import typer
 
@@ -37,6 +41,7 @@ from dspy_gate.models import (
     EXIT_ERROR,
     EXIT_GATE_FAILED,
     EXIT_PASS,
+    DiffReport,
     EvalReport,
     FLOAT_EPSILON,
 )
@@ -66,6 +71,8 @@ from dspy_gate.utils import (
 app = typer.Typer(add_completion=False, help="CI/CD regression gating and model migration for DSPy pipelines.")
 stdout_console = Console()
 stderr_console = Console(stderr=True)
+_quiet_mode = False
+_json_logs = False
 
 _REFLECTION_OPTIMIZERS = frozenset({"miprov2", "gepa", "auto"})
 
@@ -104,10 +111,29 @@ baseline_id: null
 def main_callback(
     ctx: typer.Context,
     verbose: bool = typer.Option(False, "--verbose", help="Show full tracebacks on unexpected errors."),
+    quiet: bool = typer.Option(False, "--quiet", help="Suppress routine output; errors remain visible."),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable terminal colors."),
+    json_logs: bool = typer.Option(False, "--json-logs", help="Write warnings and errors as JSON lines."),
 ) -> None:
-    ctx.obj = {"verbose": verbose}
+    global stdout_console, stderr_console, _quiet_mode, _json_logs
+    _quiet_mode = quiet
+    _json_logs = json_logs
+    stdout_console = Console(file=io.StringIO() if quiet else sys.stdout, no_color=no_color)
+    stderr_console = Console(stderr=True, no_color=no_color, soft_wrap=json_logs)
+    ctx.obj = {"verbose": verbose, "quiet": quiet, "json_logs": json_logs}
 
 
+def _log(level: str, message: str) -> None:
+    if level == "warning" and _quiet_mode:
+        return
+    if _json_logs:
+        stderr_console.print(json.dumps({"level": level, "message": message}), markup=False)
+    elif level == "error":
+        stderr_console.print(f"[bold red]Error:[/bold red] {escape(message)}")
+    elif level == "unexpected":
+        stderr_console.print(f"[bold red]Unexpected error:[/bold red] {escape(message)}")
+    else:
+        stderr_console.print(f"[yellow]Warning:[/yellow] {escape(message)}")
 def _run_guarded(ctx: typer.Context, action: Callable[[], int]) -> None:
     verbose = bool((ctx.obj or {}).get("verbose", False))
     try:
@@ -115,18 +141,61 @@ def _run_guarded(ctx: typer.Context, action: Callable[[], int]) -> None:
     except _EXIT_EXCEPTIONS:
         raise
     except DspyGateError as exc:
-        stderr_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        _log("error", str(exc))
         raise typer.Exit(EXIT_ERROR) from exc
     except Exception as exc:
-        stderr_console.print(f"[bold red]Unexpected error:[/bold red] {escape(f'{type(exc).__name__}: {exc}')}")
+        _log("unexpected", f"{type(exc).__name__}: {exc}")
         if verbose:
-            stderr_console.print(traceback.format_exc(), markup=False)
+            if _json_logs:
+                _log("debug", traceback.format_exc())
+            else:
+                stderr_console.print(traceback.format_exc(), markup=False)
         raise typer.Exit(EXIT_ERROR) from exc
     raise typer.Exit(exit_code)
 
 
 def _store_for(config: GateConfig) -> ArtifactStore:
-    return ArtifactStore(config.resolve_path(config.artifacts_dir), config.baseline_pointer_path)
+    return ArtifactStore(config.resolve_output_path(config.artifacts_dir), config.baseline_pointer_path)
+
+
+def _evaluate_with_progress(
+    module: Any,
+    records: list[Any],
+    primary_metric: Callable[..., Any],
+    stage_metrics: dict[str, Callable[..., Any]],
+    model_cfg: ModelConfig,
+    **kwargs: Any,
+) -> tuple[EvalReport, list[str]]:
+    with Progress(
+        TextColumn("{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        console=stderr_console,
+        transient=True,
+        disable=not stderr_console.is_terminal or _json_logs or _quiet_mode,
+    ) as progress:
+        task_id = progress.add_task("Evaluating examples", total=len(records))
+
+        def update(completed: int, total: int) -> None:
+            progress.update(task_id, total=total, completed=completed)
+
+        return evaluate_pipeline(
+            module,
+            records,
+            primary_metric,
+            stage_metrics,
+            model_cfg,
+            progress_callback=update,
+            **kwargs,
+        )
+
+
+def _render_diff_terminal(report: DiffReport) -> None:
+    if _json_logs:
+        for warning in report.warnings:
+            _log("warning", warning)
+    render_diff_terminal(report, stdout_console, include_warnings=not _json_logs)
 
 
 def _resolve_baseline_id(store: ArtifactStore, config: GateConfig, cli_baseline: str | None) -> str | None:
@@ -142,7 +211,7 @@ def _resolve_use_cache(use_cache_flag: bool | None, config: GateConfig) -> bool:
 
 
 def _warn(message: str) -> None:
-    stderr_console.print(f"[yellow]Warning:[/yellow] {escape(message)}")
+    _log("warning", message)
 
 
 def _warn_if_baseline_pinned(config: GateConfig) -> None:
@@ -241,23 +310,39 @@ def _print_optimizer_notes(opt_result: OptimizeResult) -> None:
     for warning in opt_result.warnings:
         _warn(warning)
     for name, reason in opt_result.skipped_optimizers.items():
-        stderr_console.print(f"[yellow]Skipped {escape(name)}:[/yellow] {escape(reason)}")
+        _log("warning", f"Skipped {name}: {reason}")
     if not opt_result.candidates_tried:
         return
-    table = Table(title=f"Auto Shootout ({escape(opt_result.selection_split or 'val')})")
-    table.add_column("Optimizer")
-    table.add_column("Utility", justify="right")
-    table.add_column("Accuracy", justify="right")
-    table.add_column("P95 (ms)", justify="right")
-    table.add_column("Budgets")
+    compact = stdout_console.width < 100
+    table = Table(
+        title=f"Auto Shootout ({escape(opt_result.selection_split or 'val')})",
+        expand=compact,
+    )
+    if compact:
+        table.add_column("Optimizer")
+        table.add_column("Utility / Accuracy", justify="right")
+        table.add_column("P95 / Budgets")
+    else:
+        table.add_column("Optimizer")
+        table.add_column("Utility", justify="right")
+        table.add_column("Accuracy", justify="right")
+        table.add_column("P95 (ms)", justify="right")
+        table.add_column("Budgets")
     for item in opt_result.candidates_tried:
-        table.add_row(
-            escape(item.optimizer),
-            f"{item.utility:.4f}",
-            f"{item.summary.accuracy:.4f}",
-            f"{item.summary.p95_latency_ms:.1f}",
-            "PASS" if item.meets_budgets else "FAIL",
-        )
+        if compact:
+            table.add_row(
+                escape(item.optimizer),
+                f"{item.utility:.4f} / {item.summary.accuracy:.4f}",
+                f"{item.summary.p95_latency_ms:.1f} ms / {'PASS' if item.meets_budgets else 'FAIL'}",
+            )
+        else:
+            table.add_row(
+                escape(item.optimizer),
+                f"{item.utility:.4f}",
+                f"{item.summary.accuracy:.4f}",
+                f"{item.summary.p95_latency_ms:.1f}",
+                "PASS" if item.meets_budgets else "FAIL",
+            )
     stdout_console.print(table)
 
 
@@ -319,7 +404,7 @@ def compile_cmd(
         opt_result = run_optimizer(optimizer, opt_ctx)
         _print_optimizer_notes(opt_result)
 
-        eval_report, eval_warnings = evaluate_pipeline(
+        eval_report, eval_warnings = _evaluate_with_progress(
             opt_result.module,
             splits.eval,
             primary_metric,
@@ -329,6 +414,7 @@ def compile_cmd(
             pass_threshold=config.metrics.pass_threshold,
             use_cache=effective_cache,
             max_errors=config.execution.max_errors,
+            max_concurrency=config.execution.max_concurrency,
             lm=lm,
         )
         for warning in eval_warnings:
@@ -469,7 +555,7 @@ def check(
                 candidate_label = "workspace"
 
             lm = default_lm_factory(config.model, effective_cache)
-            candidate_report, eval_warnings = evaluate_pipeline(
+            candidate_report, eval_warnings = _evaluate_with_progress(
                 module,
                 eval_records,
                 primary_metric,
@@ -479,6 +565,7 @@ def check(
                 pass_threshold=config.metrics.pass_threshold,
                 use_cache=effective_cache,
                 max_errors=config.execution.max_errors,
+                max_concurrency=config.execution.max_concurrency,
                 lm=lm,
             )
             runtime_warnings.extend(eval_warnings)
@@ -489,6 +576,7 @@ def check(
                 sliced_baseline = slice_eval_report(
                     baseline_report,
                     selected_ids,
+                    tag=tag.strip() if tag is not None else None,
                     input_cost_per_1m=base_manifest.input_cost_per_1m,
                     output_cost_per_1m=base_manifest.output_cost_per_1m,
                 )
@@ -512,7 +600,7 @@ def check(
             candidate_state=candidate_state,
             warnings=runtime_warnings,
         )
-        render_diff_terminal(report, stdout_console)
+        _render_diff_terminal(report)
         if markdown_out is not None:
             _write_text(markdown_out, render_diff_markdown(report))
         if json_out is not None:
@@ -569,7 +657,7 @@ def diff_artifacts(
             candidate_state=candidate_state,
             warnings=warnings,
         )
-        render_diff_terminal(report, stdout_console)
+        _render_diff_terminal(report)
         if markdown_out is not None:
             _write_text(markdown_out, render_diff_markdown(report))
         if json_out is not None:
@@ -659,7 +747,7 @@ def migrate(
         )
 
         target_lm = default_lm_factory(target_model_cfg, effective_cache)
-        baseline_on_new_report, step_a_warnings = evaluate_pipeline(
+        baseline_on_new_report, step_a_warnings = _evaluate_with_progress(
             base_module,
             splits.eval,
             primary_metric,
@@ -669,6 +757,7 @@ def migrate(
             pass_threshold=config.metrics.pass_threshold,
             use_cache=effective_cache,
             max_errors=config.execution.max_errors,
+            max_concurrency=config.execution.max_concurrency,
             lm=target_lm,
         )
         for warning in step_a_warnings:
@@ -690,7 +779,7 @@ def migrate(
         opt_result = run_optimizer(optimizer, opt_ctx)
         _print_optimizer_notes(opt_result)
 
-        recompiled_report, step_b_warnings = evaluate_pipeline(
+        recompiled_report, step_b_warnings = _evaluate_with_progress(
             opt_result.module,
             splits.eval,
             primary_metric,
@@ -700,6 +789,7 @@ def migrate(
             pass_threshold=config.metrics.pass_threshold,
             use_cache=effective_cache,
             max_errors=config.execution.max_errors,
+            max_concurrency=config.execution.max_concurrency,
             lm=target_lm,
         )
         for warning in step_b_warnings:

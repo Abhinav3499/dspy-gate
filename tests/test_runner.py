@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Lock
 import time
 
 import dspy
@@ -209,6 +210,89 @@ def test_evaluate_pipeline_metric_bugs_not_swallowed_and_warnings() -> None:
     )
     assert any("cache=True" in w for w in mismatch_warnings)
     assert any("differs from configured model" in w for w in mismatch_warnings)
+
+
+def test_evaluate_pipeline_bounded_concurrency_preserves_result_order() -> None:
+    class _SingleStep(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.step = dspy.Predict("text -> label")
+
+        def forward(self, text: str) -> dspy.Prediction:
+            return self.step(text=text)
+
+    active = 0
+    peak_active = 0
+    lock = Lock()
+
+    def respond(_request, text: str) -> str:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(0.02)
+            label = next((f"row-{i}" for i in range(6) if f"row-{i}" in text), "unknown")
+            return format_fields(label=label)
+        finally:
+            with lock:
+                active -= 1
+
+    records = [
+        DatasetRecord(id=f"row-{i}", inputs={"text": f"row-{i}"}, expected={"label": f"row-{i}"})
+        for i in range(6)
+    ]
+    updates: list[tuple[int, int]] = []
+    report, _ = evaluate_pipeline(
+        _SingleStep(),
+        records,
+        lambda gold, pred, trace=None: 1.0 if gold.label == pred.label else 0.0,
+        {},
+        ModelConfig(name="openai/gpt-4o-mini"),
+        dataset_hash="ds",
+        max_concurrency=2,
+        progress_callback=lambda completed, total: updates.append((completed, total)),
+        lm=FakeLM(respond),
+    )
+
+    assert peak_active == 2
+    assert [result.example_id for result in report.examples] == [record.id for record in records]
+    assert updates == [(i, len(records)) for i in range(1, len(records) + 1)]
+
+
+def test_parallel_evaluation_stops_submitting_after_error_limit() -> None:
+    class _SingleStep(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.step = dspy.Predict("text -> label")
+
+        def forward(self, text: str) -> dspy.Prediction:
+            return self.step(text=text)
+
+    records = [
+        DatasetRecord(id=f"row-{i}", inputs={"text": f"row-{i}"}, expected={"label": f"row-{i}"})
+        for i in range(5)
+    ]
+
+    def respond(_request, text: str) -> str | Exception:
+        if "row-0" in text:
+            return RuntimeError("first request failed")
+        return format_fields(label="row-1")
+
+    lm = FakeLM(respond)
+    with pytest.raises(EvaluationError, match="max_errors=0"):
+        evaluate_pipeline(
+            _SingleStep(),
+            records,
+            lambda gold, pred, trace=None: 1.0,
+            {},
+            ModelConfig(name="openai/gpt-4o-mini"),
+            dataset_hash="ds",
+            max_concurrency=2,
+            lm=lm,
+        )
+
+    assert len(lm.prompts) <= 2
 
 
 def test_evaluate_budgets_all_branches_and_all_errors_latency() -> None:

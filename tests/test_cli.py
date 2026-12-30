@@ -1,12 +1,15 @@
 import json
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
 
+from rich.console import Console
 from typer.testing import CliRunner
 
+import dspy_gate.cli as cli
 from dspy_gate.cli import app
-from dspy_gate.models import EXIT_ERROR, EXIT_GATE_FAILED, EXIT_PASS
+from dspy_gate.models import DiffReport, EXIT_ERROR, EXIT_GATE_FAILED, EXIT_PASS, MetricsSummary
 from conftest import FakeLM, format_fields
 
 runner = CliRunner()
@@ -74,6 +77,59 @@ def test_cli_init_and_force(tmp_path: Path) -> None:
 
     forced = runner.invoke(app, ["init", "--dir", str(tmp_path), "--force"])
     assert forced.exit_code == EXIT_PASS
+
+
+def test_cli_quiet_and_json_logs(tmp_path: Path) -> None:
+    quiet_dir = tmp_path / "quiet"
+    quiet = runner.invoke(app, ["--quiet", "init", "--dir", str(quiet_dir)])
+    assert quiet.exit_code == EXIT_PASS
+    assert quiet.output == ""
+    assert (quiet_dir / "gate.yaml").is_file()
+
+    failed = runner.invoke(app, ["--json-logs", "compile", "--config", str(tmp_path / "missing.yaml")])
+    assert failed.exit_code == EXIT_ERROR
+    log_entry = json.loads(failed.output.strip().splitlines()[-1])
+    assert log_entry["level"] == "error"
+    assert "Config file not found" in log_entry["message"]
+
+    no_color = runner.invoke(app, ["--no-color", "compile", "--config", str(tmp_path / "missing.yaml")])
+    assert no_color.exit_code == EXIT_ERROR
+    assert "\x1b[" not in no_color.output
+
+
+def test_json_logs_include_diff_report_warnings(monkeypatch) -> None:
+    summary = MetricsSummary(
+        total_examples=1,
+        passed_examples=1,
+        error_examples=0,
+        accuracy=1.0,
+        pass_rate=1.0,
+        p50_latency_ms=10.0,
+        p95_latency_ms=10.0,
+        usage_coverage=1.0,
+    )
+    report = DiffReport(
+        project="demo",
+        candidate_model="model",
+        candidate_summary=summary,
+        budget_checks=[],
+        flips=[],
+        stage_failure_counts={},
+        warnings=["candidate model differs"],
+        passed=True,
+    )
+    stdout = StringIO()
+    stderr = StringIO()
+    monkeypatch.setattr(cli, "stdout_console", Console(file=stdout, force_terminal=False))
+    monkeypatch.setattr(cli, "stderr_console", Console(file=stderr, force_terminal=False))
+    monkeypatch.setattr(cli, "_json_logs", True)
+    monkeypatch.setattr(cli, "_quiet_mode", False)
+
+    cli._render_diff_terminal(report)
+
+    assert "candidate model differs" not in stdout.getvalue()
+    log_entry = json.loads(stderr.getvalue())
+    assert log_entry == {"level": "warning", "message": "candidate model differs"}
 
 
 def test_cli_compile_check_pass_fail_and_reuse_eval(tmp_path: Path, monkeypatch) -> None:
@@ -314,6 +370,22 @@ def test_cli_check_subset_tags_and_smoke(tmp_path: Path, monkeypatch) -> None:
     assert data["baseline_summary"]["total_examples"] == 2
     assert data["removed_example_ids"] == []
     assert [s["tag"] for s in data["slice_summaries"]] == ["critical"]
+
+    routine_eval_index = next(
+        index for index, row in enumerate(rows) if row["split"] == "eval" and row["tags"] == ["routine"]
+    )
+    rows[routine_eval_index]["tags"] = ["critical"]
+    dataset_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    drift_json = tmp_path / "tag-drift.json"
+    drift = runner.invoke(
+        app,
+        ["check", "--config", str(cfg_path), "--tag", "critical", "--json-out", str(drift_json)],
+    )
+    assert drift.exit_code == EXIT_PASS, drift.output
+    drift_report = json.loads(drift_json.read_text(encoding="utf-8"))
+    assert drift_report["candidate_summary"]["total_examples"] == 3
+    assert drift_report["baseline_summary"]["total_examples"] == 2
+    assert any("dataset_hash" in warning for warning in drift_report["warnings"])
 
     smoke_res = runner.invoke(app, ["check", "--config", str(cfg_path), "--smoke"])
     assert smoke_res.exit_code == EXIT_PASS, smoke_res.output

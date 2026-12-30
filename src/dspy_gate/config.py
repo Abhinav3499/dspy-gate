@@ -152,6 +152,7 @@ class OptimizersConfig(StrictConfigModel):
 class ExecutionConfig(StrictConfigModel):
     use_cache: bool = False
     max_errors: int = Field(default=0, ge=0)
+    max_concurrency: int = Field(default=1, ge=1)
 
 
 class GateConfig(StrictConfigModel):
@@ -221,11 +222,27 @@ class GateConfig(StrictConfigModel):
             return candidate.resolve()
         return (self.base_dir / candidate).resolve()
 
+    def resolve_output_path(self, raw_path: str) -> Path:
+        candidate = Path(raw_path)
+        configured_path = candidate if candidate.is_absolute() else self.base_dir / candidate
+        if configured_path.is_symlink():
+            raise ConfigError(f"Output path must not be a symlink: {configured_path}")
+
+        try:
+            base_dir = self.base_dir.resolve()
+            resolved = configured_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ConfigError(f"Could not resolve output path '{raw_path}': {exc}") from exc
+        if not resolved.is_relative_to(base_dir):
+            raise ConfigError(f"Output path '{raw_path}' must stay within config directory '{base_dir}'")
+        return resolved
+
     @property
     def baseline_pointer_path(self) -> Path:
         if self.baseline_file is not None:
-            return self.resolve_path(self.baseline_file)
-        return self.resolve_path(self.artifacts_dir).parent / "baseline.json"
+            return self.resolve_output_path(self.baseline_file)
+        artifacts_dir = self.resolve_output_path(self.artifacts_dir)
+        return self.resolve_output_path(str(artifacts_dir.parent / "baseline.json"))
 
     def config_hash(self) -> str:
         # Hash locally with stdlib so config.py stays independent of utils.py.

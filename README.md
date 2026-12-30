@@ -155,6 +155,8 @@ Compares three rows side by side:
 
 ## Architecture
 
+Operational guides: [Troubleshooting](docs/troubleshooting.md), [Performance tuning](docs/performance.md), and [Artifact schema notes](docs/schema-migrations.md).
+
 Dependencies flow strictly downward with zero cycles (simplified DAG; direct imports to `config.py`, `models.py`, and `utils.py` omitted below `cli.py`):
 
 ```mermaid

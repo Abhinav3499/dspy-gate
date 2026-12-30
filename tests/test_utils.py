@@ -6,8 +6,11 @@ import dspy
 import pytest
 from pydantic import BaseModel
 
+from dspy_gate.models import DatasetRecord, DatasetSplits
 from dspy_gate.utils import (
     canonical_json,
+    compute_dataset_hash,
+    compute_pipeline_fingerprint,
     estimate_cost_per_1k,
     extract_token_usage,
     generate_compile_id,
@@ -124,3 +127,69 @@ def test_extract_token_usage_rejects_bad_numeric_values() -> None:
     for bad in [float("nan"), float("inf"), -1, 1.5, True]:
         pred = SimpleNamespace(get_lm_usage=lambda v=bad: {"m": {"prompt_tokens": v, "completion_tokens": 5}})
         assert extract_token_usage(pred) == (None, None)
+
+
+def test_dataset_hash_is_stable_and_tracks_semantic_changes() -> None:
+    record = DatasetRecord(id="ex-1", inputs={"text": "hello"}, expected={"label": "ok"})
+    splits = DatasetSplits(train=[record], val=[], eval=[])
+    first_hash = compute_dataset_hash(splits)
+
+    assert compute_dataset_hash(splits) == first_hash
+    assert compute_dataset_hash(DatasetSplits(train=[], val=[], eval=[record])) != first_hash
+
+    changed = record.model_copy(update={"expected": {"label": "different"}})
+    assert compute_dataset_hash(DatasetSplits(train=[changed], val=[], eval=[])) != first_hash
+    tagged = record.model_copy(update={"tags": ["critical"]})
+    assert compute_dataset_hash(DatasetSplits(train=[tagged], val=[], eval=[])) != first_hash
+
+
+def test_pipeline_fingerprint_is_stable_and_tracks_signature_changes() -> None:
+    class _SigV1(dspy.Signature):
+        """Answer directly."""
+
+        question: str = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    class _SigV2(dspy.Signature):
+        """Answer concisely."""
+
+        question: str = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    class _SigV3(dspy.Signature):
+        """Answer directly."""
+
+        question: str = dspy.InputField(desc="question from the user")
+        answer: str = dspy.OutputField(desc="plain text response")
+
+    class _SigV4(dspy.Signature):
+        """Answer directly."""
+
+        question: str = dspy.InputField()
+        answer: int = dspy.OutputField()
+
+    class _PipelineV1(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict(_SigV1)
+
+    class _PipelineV2(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict(_SigV2)
+
+    class _PipelineV3(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict(_SigV3)
+
+    class _PipelineV4(dspy.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.predict = dspy.Predict(_SigV4)
+
+    first = compute_pipeline_fingerprint(_PipelineV1())
+    assert compute_pipeline_fingerprint(_PipelineV1()) == first
+    assert compute_pipeline_fingerprint(_PipelineV2()) != first
+    assert compute_pipeline_fingerprint(_PipelineV3()) != first
+    assert compute_pipeline_fingerprint(_PipelineV4()) != first

@@ -1,7 +1,9 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+import errno
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import types
@@ -17,6 +19,7 @@ from dspy_gate.models import (
     LoadError,
     OptimizerUnavailableError,
 )
+from dspy_gate.safe_paths import read_file_beneath, supports_directory_descriptors
 from dspy_gate.utils import canonical_json, sha256_prefix
 
 _EXTRA_RESERVED_KEYS = frozenset({"inputs", "labels", "with_inputs", "demos"})
@@ -64,12 +67,14 @@ def load_jsonl(path: Path) -> list[DatasetRecord]:
         if not resolved.is_file():
             raise LoadError(f"Dataset file not found: {resolved}")
         with resolved.open("r", encoding="utf-8", newline=None) as handle:
-            lines = list(handle)
+            return _load_jsonl_lines(handle, resolved)
     except LoadError:
         raise
     except (OSError, UnicodeDecodeError) as exc:
         raise LoadError(f"Failed to read dataset '{path}': {exc}") from exc
 
+
+def _load_jsonl_lines(lines: Iterable[str], path: Path) -> list[DatasetRecord]:
     records: list[DatasetRecord] = []
     for line_number, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
@@ -78,15 +83,15 @@ def load_jsonl(path: Path) -> list[DatasetRecord]:
         try:
             payload = json.loads(stripped, parse_constant=_reject_json_constant)
         except (json.JSONDecodeError, ValueError) as exc:
-            raise LoadError(f"{resolved}:{line_number}: invalid JSON: {exc}") from exc
+            raise LoadError(f"{path}:{line_number}: invalid JSON: {exc}") from exc
         if not isinstance(payload, dict):
-            raise LoadError(f"{resolved}:{line_number}: each JSONL row must be an object")
+            raise LoadError(f"{path}:{line_number}: each JSONL row must be an object")
         try:
             record = DatasetRecord.model_validate(payload)
         except ValidationError as exc:
-            raise LoadError(f"{resolved}:{line_number}: invalid record schema: {exc}") from exc
+            raise LoadError(f"{path}:{line_number}: invalid record schema: {exc}") from exc
 
-        _validate_record_keys(record, line_number, resolved)
+        _validate_record_keys(record, line_number, path)
         records.append(_assign_default_id(record))
 
     return records
@@ -244,17 +249,42 @@ def is_file_spec(target: str) -> bool:
 
 def _resolve_file_target(target: str, base_dir: Path) -> Path:
     path = Path(target)
-    return path.resolve() if path.is_absolute() else (base_dir / path).resolve()
-
-
-def _import_from_file(resolved_path: Path) -> Any:
     try:
-        if not resolved_path.is_file():
-            raise LoadError(f"Python file not found: {resolved_path}")
-        source_bytes = resolved_path.read_bytes()
+        resolved = path.resolve() if path.is_absolute() else (base_dir / path).resolve()
+        resolved_base = base_dir.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise LoadError(f"Could not resolve Python file '{target}': {exc}") from exc
+    if not resolved.is_relative_to(resolved_base):
+        raise LoadError(f"Python file '{target}' must stay within config directory '{resolved_base}'")
+    return resolved
+
+
+def _reject_symlinked_components(path: Path) -> None:
+    absolute_path = path.absolute()
+    current = Path(absolute_path.anchor)
+    for part in absolute_path.parts[1:]:
+        current /= part
+        if current.is_symlink():
+            raise LoadError(f"Python file path must not contain symlinks: {current}")
+
+
+def _import_from_file(resolved_path: Path, base_dir: Path) -> Any:
+    resolved_path = _resolve_file_target(str(resolved_path), base_dir)
+    try:
+        if supports_directory_descriptors():
+            source_bytes = read_file_beneath(base_dir, resolved_path)
+        else:
+            _reject_symlinked_components(resolved_path)
+            if not resolved_path.is_file():
+                raise LoadError(f"Python file not found: {resolved_path}")
+            descriptor = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(descriptor, "rb") as handle:
+                source_bytes = handle.read()
     except LoadError:
         raise
     except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise LoadError(f"Python file path contains a symlink or non-directory component: {resolved_path}") from exc
         raise LoadError(f"Failed reading '{resolved_path}': {exc}") from exc
 
     # Append so user directory siblings never shadow stdlib or installed packages.
@@ -287,7 +317,7 @@ def _import_from_file(resolved_path: Path) -> Any:
 def load_symbol(spec: str, base_dir: Path) -> Any:
     target, symbol_name = parse_symbol_spec(spec)
     if is_file_spec(target):
-        module = _import_from_file(_resolve_file_target(target, base_dir))
+        module = _import_from_file(_resolve_file_target(target, base_dir), base_dir)
     else:
         try:
             module = importlib.import_module(target)

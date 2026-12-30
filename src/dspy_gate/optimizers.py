@@ -297,6 +297,7 @@ def _run_auto_shootout(ctx: OptimizeContext) -> OptimizeResult:
                 pass_threshold=selection_ctx.config.metrics.pass_threshold,
                 use_cache=selection_ctx.use_cache,
                 max_errors=selection_ctx.config.execution.max_errors,
+                max_concurrency=selection_ctx.config.execution.max_concurrency,
                 lm=selection_ctx.lm,
             )
             warnings.extend(eval_warnings)
