@@ -1,5 +1,7 @@
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 from typing import Any, TypeVar
@@ -107,6 +109,20 @@ class ArtifactStore:
         self.validate_compile_id(compile_id)
         return self.artifacts_dir / compile_id
 
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        lock_dir = self.baseline_pointer_path.parent
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / f".{self.baseline_pointer_path.name}.lock"
+        with lock_path.open("a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+
     def save_artifact(
         self,
         module: dspy.Module,
@@ -202,6 +218,8 @@ class ArtifactStore:
     def get_baseline_id(self) -> str | None:
         if not self.baseline_pointer_path.exists() and not self.baseline_pointer_path.is_symlink():
             return None
+        if self.baseline_pointer_path.is_symlink() and not self.baseline_pointer_path.exists():
+            return None
         pointer = _load_json_model(
             self.baseline_pointer_path,
             self.baseline_pointer_path.parent,
@@ -219,8 +237,9 @@ class ArtifactStore:
             compile_id=compile_id,
             promoted_at=promoted_at or utc_now_iso(),
         )
-        try:
-            _write_model_atomic(self.baseline_pointer_path, pointer)
-        except OSError as exc:
-            raise ArtifactError(f"Failed updating baseline pointer '{self.baseline_pointer_path}': {exc}") from exc
+        with self._file_lock():
+            try:
+                _write_model_atomic(self.baseline_pointer_path, pointer)
+            except OSError as exc:
+                raise ArtifactError(f"Failed updating baseline pointer '{self.baseline_pointer_path}': {exc}") from exc
         return self.baseline_pointer_path
