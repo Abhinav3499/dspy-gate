@@ -28,7 +28,7 @@ dspy-gate/
 │       └── dataset.jsonl
 ├── src/
 │   └── dspy_gate/
-│       ├── __init__.py          # Exports __version__ = "0.1.0"
+│       ├── __init__.py          # Exports __version__ from package metadata
 │       ├── models.py
 │       ├── config.py
 │       ├── utils.py
@@ -55,7 +55,7 @@ dspy-gate/
 `pyproject.toml`:
 - Build backend: `hatchling` (`packages = ["src/dspy_gate"]`).
 - `name = "dspy-gate"`, `version = "0.1.0"`, `requires-python = ">=3.10"`.
-- Runtime dependencies: `dspy>=3.0`, `typer>=0.12`, `pydantic>=2.0`, `pyyaml>=6.0`, `rich>=13.0`.
+- Runtime dependencies: `dspy>=3.5`, `typer>=0.12`, `pydantic>=2.0`, `pyyaml>=6.0`, `rich>=13.0`.
 - Optional extras:
   - `dev = ["pytest>=8.0"]`
   - `gepa = ["gepa"]`
@@ -750,7 +750,7 @@ Diff & formatting rules:
 
 Global behavior:
 - Top-level Typer callback supports `--verbose` (prints traceback on unexpected errors).
-- Command execution wrapper catches `DspyGateError` and fallback `Exception`, **explicitly re-raising `(typer.Exit, click.exceptions.Exit)` first** (so `EXIT_GATE_FAILED` = `1` is never swallowed into `2`), prints concise sanitized error via Rich to `stderr`, and exits `EXIT_ERROR` (`2`).
+- Command execution wrapper catches `DspyGateError` and fallback `Exception`, **explicitly re-raising `_EXIT_EXCEPTIONS` first** (`typer.Exit`, plus `click.exceptions.Exit` when `click` is installed; Typer 0.30+ no longer depends on `click`) so `EXIT_GATE_FAILED` = `1` is never swallowed into `2`, prints concise sanitized error via Rich to `stderr`, and exits `EXIT_ERROR` (`2`).
 - `warn_unmatched_stage_metrics` prints warnings to `stderr` in `compile`, `check`, and `migrate`.
 - Tri-state cache option: `--use-cache / --no-use-cache` (default `None`, falling back to `config.execution.use_cache`); applies to `reflection_lm` construction as well.
 - `--markdown-out` resolves relative to CWD and creates parent directories.

@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 from typer.testing import CliRunner
 
@@ -201,3 +203,30 @@ def test_cli_migrate_3way_and_preflight_pricing_check(tmp_path: Path, monkeypatc
     )
     assert forced.exit_code == EXIT_PASS, forced.output
     assert json.loads((tmp_path / ".dspy_gate" / "baseline.json").read_text())["compile_id"] != prev_baseline
+
+
+def test_cli_imports_without_click() -> None:
+    # Import typer first so this test also passes on older Typer (<0.30) that still requires click.
+    script = (
+        "import sys, typer\n"
+        "sys.modules['click'] = None\n"
+        "sys.modules['click.exceptions'] = None\n"
+        "import dspy_gate.cli as cli\n"
+        "assert cli._EXIT_EXCEPTIONS == (typer.Exit,)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_version_fallback_when_uninstalled() -> None:
+    script = (
+        "import importlib, importlib.metadata as meta, dspy_gate\n"
+        "assert isinstance(dspy_gate.__version__, str) and dspy_gate.__version__\n"
+        "def _missing(_name):\n"
+        "    raise meta.PackageNotFoundError(_name)\n"
+        "meta.version = _missing\n"
+        "importlib.reload(dspy_gate)\n"
+        "assert dspy_gate.__version__ == '0.0.0+unknown'\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

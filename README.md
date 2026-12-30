@@ -14,19 +14,29 @@ Instead of treating prompts as static strings, `dspy-gate` versions compiled DSP
 
 ## Quickstart
 
-### 1. Install and run offline tests
+### 1. Install
 
 ```bash
-pip install -e ".[dev]"
-pytest
+pip install dspy-gate
 ```
 
-All unit and CLI tests run offline with zero API keys using [`FakeLM`](tests/conftest.py) backed by DSPy 3.5's `lm15.Engine` contract.
+Or run without creating a virtualenv using [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uvx dspy-gate --help
+```
 
 Optional extra for the reflective `GEPA` optimizer:
 
 ```bash
-pip install -e ".[gepa]"
+pip install "dspy-gate[gepa]"
+```
+
+For local development and offline tests (zero API keys via [`FakeLM`](tests/conftest.py) on DSPy 3.5's `lm15.Engine`):
+
+```bash
+pip install -e ".[dev]"
+pytest
 ```
 
 ### 2. Initialize a config
