@@ -187,7 +187,24 @@ See [docs/HLD.md](docs/HLD.md) for a beginner-friendly overview and design decis
 
 ## GitHub Actions
 
-[`.github/workflows/dspy-gate.yml`](.github/workflows/dspy-gate.yml) uses `pull_request` (never `pull_request_target`) for fork safety and also runs on pushes to `main`:
+Drop `dspy-gate` into any repository using the reusable composite action ([`action.yml`](action.yml)), passing whichever provider API key your `gate.yaml` uses via `env:`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write # omit if setting comment-pr: "false"
+
+steps:
+  - uses: actions/checkout@v4
+  - uses: Abhinav3499/dspy-gate@main
+    with:
+      config: examples/incident_triage/gate.yaml
+      smoke: "true" # optional fast 15% subset
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+```
+
+In this repo, [`.github/workflows/dspy-gate.yml`](.github/workflows/dspy-gate.yml) uses `pull_request` (never `pull_request_target`) for fork safety and also runs on pushes to `main`:
 - Runs offline `pytest` across Python `3.10`–`3.13` and verifies packaging (`python -m build` + `twine check`) on every PR and push.
 - Runs live `dspy-gate check` and posts a sticky PR comment only on same-repo PRs when `OPENAI_API_KEY` is configured.
 - To activate `max_accuracy_drop` regression gating in CI, commit a promoted `.dspy_gate/baseline.json` (and its artifact directory) or pass `--baseline <compile_id>`.
