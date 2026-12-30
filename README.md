@@ -77,6 +77,7 @@ Useful flags:
 - `--baseline <compile_id>` — compare against a specific baseline instead of `baseline.json`
 - `--candidate <compile_id> --reuse-eval` — diff two saved artifacts offline with zero LLM calls
 - `--uncompiled` — evaluate modified pipeline code/instructions before re-compiling
+- `--min-confidence 0.95` — gate regressions using paired bootstrap confidence (superseding raw `max_accuracy_drop`; also configurable via `budgets.min_confidence`)
 
 ### 5. Migrate to a cheaper or local model (`migrate`)
 

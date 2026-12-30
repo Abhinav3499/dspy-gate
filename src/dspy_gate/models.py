@@ -199,6 +199,18 @@ class FlippedCase(BaseModel):
     note: str | None = None
 
 
+class PairedStats(BaseModel):
+    paired_examples: int
+    pass_to_fail: int
+    fail_to_pass: int
+    mcnemar_p_value: float
+    mean_score_delta: float
+    ci_level: float
+    ci_low: float
+    ci_high: float
+    significant_regression: bool
+
+
 class DiffReport(BaseModel):
     project: str
     baseline_id: str | None = None
@@ -210,6 +222,7 @@ class DiffReport(BaseModel):
     budget_checks: list[BudgetCheckResult]
     flips: list[FlippedCase]
     stage_failure_counts: dict[str, int]
+    paired_stats: PairedStats | None = None
     added_example_ids: list[str] = Field(default_factory=list)
     removed_example_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

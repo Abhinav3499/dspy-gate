@@ -10,6 +10,7 @@ from dspy_gate.reporter import (
     _md_code,
     build_diff_report,
     build_migration_report,
+    exact_mcnemar_p_value,
     render_diff_markdown,
     render_diff_terminal,
     render_migration_markdown,
@@ -183,3 +184,99 @@ def test_build_migration_report_formulas_zero_guards_and_terminal_budgets() -> N
         "new_1",
     )
     assert zero_cost.cost_savings_pct is None
+
+
+def test_exact_mcnemar_p_value_and_large_n_safety() -> None:
+    assert exact_mcnemar_p_value(0, 0) == pytest.approx(1.0)
+    assert exact_mcnemar_p_value(5, 5) == pytest.approx(1.0)
+    assert exact_mcnemar_p_value(6, 0) == pytest.approx(2.0 / 64.0)
+    p_large = exact_mcnemar_p_value(800, 700)
+    assert 0.0 < p_large < 0.02
+
+
+def test_paired_significance_gating_suppresses_noise_and_flags_real_drop() -> None:
+    # Noisy drop: 2 PASS->FAIL and 1 FAIL->PASS on 40 examples (raw drop 0.025, CI crosses 0).
+    noisy_base = [_example(f"ex-{i}", i != 0, 1.0 if i != 0 else 0.0) for i in range(40)]
+    noisy_cand = [_example(f"ex-{i}", i not in (1, 2), 1.0 if i not in (1, 2) else 0.0) for i in range(40)]
+    base_rep = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(39 / 40, total=40, passed=39), examples=noisy_base)
+    cand_rep = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(38 / 40, total=40, passed=38), examples=noisy_cand)
+
+    gated_noise = build_diff_report(
+        "demo",
+        cand_rep,
+        BudgetsConfig(max_accuracy_drop=0.01, min_confidence=0.95),
+        baseline_report=base_rep,
+    )
+    assert gated_noise.passed
+    assert gated_noise.paired_stats is not None
+    assert not gated_noise.paired_stats.significant_regression
+    by_name = {c.name: c for c in gated_noise.budget_checks}
+    assert by_name["max_accuracy_drop"].status == "SKIPPED"
+    assert by_name["significant_regression"].status == "PASS"
+    assert "### Statistical Significance" in render_diff_markdown(gated_noise)
+
+    buf = StringIO()
+    render_diff_terminal(gated_noise, Console(file=buf, force_terminal=False))
+    assert "McNemar p=" in buf.getvalue()
+
+    # Clear regression: 10 PASS->FAIL and 0 FAIL->PASS on 40 examples (CI strictly below -0.05).
+    bad_cand = [_example(f"ex-{i}", i >= 10, 1.0 if i >= 10 else 0.0) for i in range(40)]
+    bad_rep = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(30 / 40, total=40, passed=30), examples=bad_cand)
+    gated_real = build_diff_report(
+        "demo",
+        bad_rep,
+        BudgetsConfig(max_accuracy_drop=0.05, min_confidence=0.95),
+        baseline_report=base_rep,
+    )
+    assert not gated_real.passed
+    assert gated_real.paired_stats is not None
+    assert gated_real.paired_stats.significant_regression
+    assert {c.name: c.status for c in gated_real.budget_checks}["significant_regression"] == "FAIL"
+
+    # Underpowered sample warning when paired examples < 20.
+    small_base = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(1.0, total=4, passed=4), examples=[_example(f"s-{i}", True, 1.0) for i in range(4)])
+    small_cand = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(0.75, total=4, passed=3), examples=[_example(f"s-{i}", i != 0, 1.0 if i != 0 else 0.0) for i in range(4)])
+    small_rep = build_diff_report("demo", small_cand, BudgetsConfig(min_confidence=0.95), baseline_report=small_base)
+    assert any("underpowered" in w for w in small_rep.warnings)
+
+    # No baseline -> skipped check, no crash.
+    no_base = build_diff_report("demo", small_cand, BudgetsConfig(min_confidence=0.95))
+    assert no_base.passed
+    assert no_base.paired_stats is None
+    assert {c.name: c.status for c in no_base.budget_checks}["significant_regression"] == "SKIPPED"
+    assert {c.name: c.threshold for c in no_base.budget_checks}["significant_regression"] == pytest.approx(0.0)
+
+
+def test_paired_significance_edge_cases() -> None:
+    from dspy_gate.models import EvaluationError
+
+    # Disjoint IDs with min_confidence set keeps raw max_accuracy_drop active and skips significance check.
+    base_a = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h1", summary=_summary(1.0, total=2, passed=2), examples=[_example("a1", True, 1.0), _example("a2", True, 1.0)])
+    cand_b = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h2", summary=_summary(0.5, total=2, passed=1), examples=[_example("b1", True, 1.0), _example("b2", False, 0.0)])
+    disjoint = build_diff_report("demo", cand_b, BudgetsConfig(max_accuracy_drop=0.10, min_confidence=0.95), baseline_report=base_a)
+    assert not disjoint.passed
+    assert disjoint.paired_stats is None
+    by_name = {c.name: c for c in disjoint.budget_checks}
+    assert by_name["max_accuracy_drop"].status == "FAIL"
+    assert by_name["significant_regression"].status == "SKIPPED"
+    assert by_name["significant_regression"].threshold == pytest.approx(-0.10)
+
+    # Constant partial-credit drop (no binary flips -> McNemar p=1.0) at exact boundary.
+    const_base = EvalReport(model="m", pass_threshold=0.4, dataset_hash="h", summary=_summary(1.0, total=4, passed=4), examples=[_example(f"c{i}", True, 1.0) for i in range(4)])
+    const_cand = EvalReport(model="m", pass_threshold=0.4, dataset_hash="h", summary=_summary(0.5, total=4, passed=4), examples=[_example(f"c{i}", True, 0.5) for i in range(4)])
+    exact_bound = build_diff_report("demo", const_cand, BudgetsConfig(max_accuracy_drop=0.5, min_confidence=0.95), baseline_report=const_base)
+    assert exact_bound.passed
+    assert exact_bound.paired_stats is not None
+    assert exact_bound.paired_stats.mcnemar_p_value == pytest.approx(1.0)
+    assert not exact_bound.paired_stats.significant_regression
+
+    # Default (min_confidence=None) still computes paired_stats while gating on raw max_accuracy_drop.
+    raw_gated = build_diff_report("demo", const_cand, BudgetsConfig(max_accuracy_drop=0.10), baseline_report=const_base)
+    assert not raw_gated.passed
+    assert raw_gated.paired_stats is not None
+    assert "significant_regression" not in {c.name for c in raw_gated.budget_checks}
+
+    # Non-finite scores raise EvaluationError instead of silently passing.
+    nan_cand = EvalReport(model="m", pass_threshold=0.5, dataset_hash="h", summary=_summary(0.0, total=1, passed=0), examples=[_example("c0", False, float("nan"))])
+    with pytest.raises(EvaluationError):
+        build_diff_report("demo", nan_cand, BudgetsConfig(min_confidence=0.95), baseline_report=const_base)

@@ -89,6 +89,7 @@ class MetricsConfig(StrictConfigModel):
 class BudgetsConfig(StrictConfigModel):
     min_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
     max_accuracy_drop: float | None = Field(default=None, ge=0.0, le=1.0)
+    min_confidence: float | None = Field(default=None, gt=0.5, lt=1.0)
     max_p95_latency_ms: float | None = Field(default=None, gt=0.0)
     max_avg_cost_usd_per_1k: float | None = Field(default=None, ge=0.0)
 

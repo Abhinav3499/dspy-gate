@@ -41,8 +41,10 @@ from dspy_gate.models import (
 )
 from dspy_gate.optimizers import OptimizeContext, OptimizeResult, run_optimizer
 from dspy_gate.reporter import (
+    apply_significance_gate,
     build_diff_report,
     build_migration_report,
+    compute_paired_stats,
     render_diff_markdown,
     render_diff_terminal,
     render_migration_markdown,
@@ -368,6 +370,11 @@ def check(
     candidate: str | None = typer.Option(None, "--candidate", help="Candidate compile_id."),
     reuse_eval: bool = typer.Option(False, "--reuse-eval", help="Reuse candidate's saved eval_results.json."),
     uncompiled: bool = typer.Option(False, "--uncompiled", help="Evaluate current pipeline without saved state."),
+    min_confidence: float | None = typer.Option(
+        None,
+        "--min-confidence",
+        help="Gate regressions on paired bootstrap confidence (e.g. 0.95).",
+    ),
     use_cache: bool | None = typer.Option(None, "--use-cache/--no-use-cache", help="Override execution.use_cache."),
     markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Write Markdown diff report to path."),
 ) -> None:
@@ -376,8 +383,15 @@ def check(
             raise ConfigError("--reuse-eval requires --candidate <compile_id>.")
         if candidate is not None and uncompiled:
             raise ConfigError("--candidate and --uncompiled are mutually exclusive.")
+        if min_confidence is not None and not 0.5 < min_confidence < 1.0:
+            raise ConfigError(f"--min-confidence must be between 0.5 and 1.0 (exclusive), got {min_confidence}.")
 
         config = load_config(config_path)
+        effective_budgets = (
+            config.budgets.model_copy(update={"min_confidence": min_confidence})
+            if min_confidence is not None
+            else config.budgets
+        )
         store = _store_for(config)
         baseline_id = _resolve_baseline_id(store, config, baseline)
         cand_id = store.validate_compile_id(candidate) if candidate is not None else None
@@ -435,7 +449,7 @@ def check(
         report = build_diff_report(
             config.project,
             candidate_report,
-            config.budgets,
+            effective_budgets,
             baseline_report=baseline_report,
             baseline_id=baseline_id,
             baseline_model=baseline_model,
@@ -600,6 +614,22 @@ def migrate(
                 baseline=baseline_summary,
                 skip_cost_check=skip_cost,
             )
+            if config.budgets.min_confidence is not None:
+                baseline_report = store.load_eval_report(baseline_id)
+                paired_stats = compute_paired_stats(
+                    {item.example_id: item for item in baseline_report.examples},
+                    {item.example_id: item for item in recompiled_report.examples},
+                    ci_level=config.budgets.min_confidence,
+                    tolerance=config.budgets.max_accuracy_drop or 0.0,
+                )
+                budget_checks, sig_warnings = apply_significance_gate(
+                    budget_checks,
+                    config.budgets,
+                    paired_stats,
+                    has_baseline=True,
+                )
+                for warning in sig_warnings:
+                    _warn(warning)
             budgets_ok = all(check.status != "FAIL" for check in budget_checks)
             if budgets_ok or force_promote:
                 if not budgets_ok:

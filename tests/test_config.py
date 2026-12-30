@@ -148,3 +148,13 @@ def test_symbol_specs_are_stripped_and_model_compile_id_validated(tmp_path: Path
 
     with pytest.raises(ValidationError):
         DatasetRecord(inputs={"a": float("nan")}, expected={"b": 1})
+
+
+def test_min_confidence_bounds_validation(tmp_path: Path) -> None:
+    for label, raw in [("half", "0.5"), ("one", "1.0"), ("low", "0.2"), ("nan", ".nan"), ("inf", ".inf")]:
+        body = VALID_BASE + f"budgets:\n  min_confidence: {raw}\n"
+        with pytest.raises(ConfigError):
+            load_config(_write_yaml(tmp_path / f"bad_conf_{label}.yaml", body))
+
+    ok_cfg = load_config(_write_yaml(tmp_path / "ok_conf.yaml", VALID_BASE + "budgets:\n  min_confidence: 0.95\n"))
+    assert ok_cfg.budgets.min_confidence == pytest.approx(0.95)

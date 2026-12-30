@@ -1,4 +1,6 @@
 from collections import Counter
+import math
+import random
 
 from rich.console import Console
 from rich.markup import escape
@@ -9,19 +11,26 @@ from dspy_gate.models import (
     BudgetCheckResult,
     DiffReport,
     EvalReport,
+    EvaluationError,
     ExampleResult,
     FLOAT_EPSILON,
     FlippedCase,
     MetricsSummary,
     MigrationReport,
     MigrationRow,
+    PairedStats,
 )
 from dspy_gate.runner import evaluate_budgets
+from dspy_gate.utils import percentile
 
 MAX_CELL_LEN = 200
 MAX_DISPLAY_FLIPS = 50
 MAX_MARKDOWN_IDS = 50
 MAX_MARKDOWN_CHARS = 60_000
+DEFAULT_CI_LEVEL = 0.95
+BOOTSTRAP_ITERATIONS = 2000
+BOOTSTRAP_SEED = 42
+UNDERPOWERED_PAIRED_THRESHOLD = 20
 _TRUNCATION_NOTICE = "\n\n... (report truncated to stay within GitHub PR comment limits)\n"
 
 
@@ -157,6 +166,134 @@ def _render_budget_checks_terminal(checks: list[BudgetCheckResult], console: Con
     console.print(checks_table)
 
 
+def _log_binom_pmf(k: int, n: int) -> float:
+    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1) - n * math.log(2.0)
+
+
+def exact_mcnemar_p_value(pass_to_fail: int, fail_to_pass: int) -> float:
+    discordant = pass_to_fail + fail_to_pass
+    if discordant == 0:
+        return 1.0
+    tail_k = min(pass_to_fail, fail_to_pass)
+    tail_prob = sum(math.exp(_log_binom_pmf(k, discordant)) for k in range(tail_k + 1))
+    return min(1.0, 2.0 * tail_prob)
+
+
+def _format_ci_pct(confidence: float) -> str:
+    return f"{confidence * 100:g}%"
+
+
+def compute_paired_stats(
+    baseline_by_id: dict[str, ExampleResult],
+    candidate_by_id: dict[str, ExampleResult],
+    *,
+    ci_level: float = DEFAULT_CI_LEVEL,
+    tolerance: float = 0.0,
+    iterations: int = BOOTSTRAP_ITERATIONS,
+    seed: int = BOOTSTRAP_SEED,
+) -> PairedStats | None:
+    shared_ids = sorted(set(baseline_by_id) & set(candidate_by_id))
+    if not shared_ids:
+        return None
+
+    deltas = [candidate_by_id[eid].score - baseline_by_id[eid].score for eid in shared_ids]
+    if not all(math.isfinite(delta) for delta in deltas):
+        raise EvaluationError("Paired significance calculation requires finite example scores.")
+    pass_to_fail = sum(1 for eid in shared_ids if baseline_by_id[eid].passed and not candidate_by_id[eid].passed)
+    fail_to_pass = sum(1 for eid in shared_ids if not baseline_by_id[eid].passed and candidate_by_id[eid].passed)
+    mean_delta = sum(deltas) / len(deltas)
+
+    if min(deltas) == max(deltas):
+        ci_low = ci_high = mean_delta
+    else:
+        rng = random.Random(seed)
+        n = len(deltas)
+        boot_means = [sum(rng.choices(deltas, k=n)) / n for _ in range(iterations)]
+        alpha = 1.0 - ci_level
+        ci_low = percentile(boot_means, (alpha / 2.0) * 100.0)
+        ci_high = percentile(boot_means, (1.0 - alpha / 2.0) * 100.0)
+
+    return PairedStats(
+        paired_examples=len(shared_ids),
+        pass_to_fail=pass_to_fail,
+        fail_to_pass=fail_to_pass,
+        mcnemar_p_value=exact_mcnemar_p_value(pass_to_fail, fail_to_pass),
+        mean_score_delta=mean_delta,
+        ci_level=ci_level,
+        ci_low=ci_low,
+        ci_high=ci_high,
+        significant_regression=ci_high < -(tolerance + FLOAT_EPSILON),
+    )
+
+
+def apply_significance_gate(
+    budget_checks: list[BudgetCheckResult],
+    budgets: BudgetsConfig,
+    paired_stats: PairedStats | None,
+    *,
+    has_baseline: bool,
+) -> tuple[list[BudgetCheckResult], list[str]]:
+    if budgets.min_confidence is None:
+        return budget_checks, []
+
+    tolerance = budgets.max_accuracy_drop or 0.0
+    threshold = 0.0 if tolerance == 0.0 else -tolerance
+    ci_pct = _format_ci_pct(budgets.min_confidence)
+    warnings: list[str] = []
+
+    if not has_baseline:
+        return [
+            *budget_checks,
+            BudgetCheckResult(
+                name="significant_regression",
+                status="SKIPPED",
+                actual=None,
+                threshold=threshold,
+                message="No baseline configured.",
+            ),
+        ], warnings
+
+    if paired_stats is None:
+        return [
+            *budget_checks,
+            BudgetCheckResult(
+                name="significant_regression",
+                status="SKIPPED",
+                actual=None,
+                threshold=threshold,
+                message="No overlapping examples between baseline and candidate; keeping raw max_accuracy_drop check.",
+            ),
+        ], warnings
+
+    # Let the confidence interval gate supersede the raw point-estimate drop check.
+    updated_checks = [
+        check.model_copy(update={"status": "SKIPPED", "message": f"Gated by min_confidence ({ci_pct})."})
+        if check.name == "max_accuracy_drop"
+        else check
+        for check in budget_checks
+    ]
+    if paired_stats.paired_examples < UNDERPOWERED_PAIRED_THRESHOLD:
+        warnings.append(
+            f"Only {paired_stats.paired_examples} paired example(s); "
+            f"significance gating at {ci_pct} may be underpowered."
+        )
+    passed_sig = not paired_stats.significant_regression
+    relation = "overlaps or exceeds" if passed_sig else "lies below"
+    updated_checks.append(
+        BudgetCheckResult(
+            name="significant_regression",
+            status="PASS" if passed_sig else "FAIL",
+            actual=paired_stats.ci_high,
+            threshold=threshold,
+            message=(
+                f"{ci_pct} CI [{paired_stats.ci_low:+.4f}, {paired_stats.ci_high:+.4f}] "
+                f"{relation} {threshold:+.4f} (McNemar p={paired_stats.mcnemar_p_value:.4f})"
+            ),
+        )
+    )
+    return updated_checks, warnings
+
+
 def build_diff_report(
     project: str,
     candidate_report: EvalReport,
@@ -175,6 +312,9 @@ def build_diff_report(
     flips: list[FlippedCase] = []
     added_ids: list[str] = []
     removed_ids: list[str] = []
+    paired_stats: PairedStats | None = None
+    tolerance = budgets.max_accuracy_drop or 0.0
+    ci_level = budgets.min_confidence if budgets.min_confidence is not None else DEFAULT_CI_LEVEL
 
     if baseline_report is not None:
         if baseline_report.dataset_hash != candidate_report.dataset_hash:
@@ -192,6 +332,7 @@ def build_diff_report(
         cand_by_id = {item.example_id: item for item in candidate_report.examples}
         added_ids = sorted(set(cand_by_id) - set(base_by_id))
         removed_ids = sorted(set(base_by_id) - set(cand_by_id))
+        paired_stats = compute_paired_stats(base_by_id, cand_by_id, ci_level=ci_level, tolerance=tolerance)
 
         for example_id in sorted(set(base_by_id) & set(cand_by_id)):
             base_item = base_by_id[example_id]
@@ -217,6 +358,14 @@ def build_diff_report(
 
         flips.sort(key=lambda item: (0 if item.direction == "PASS -> FAIL" else 1, item.example_id))
 
+    budget_checks, sig_warnings = apply_significance_gate(
+        budget_checks,
+        budgets,
+        paired_stats,
+        has_baseline=baseline_report is not None,
+    )
+    report_warnings.extend(sig_warnings)
+
     stage_counter: Counter[str] = Counter(
         item.first_failure_stage
         for item in candidate_report.examples
@@ -236,6 +385,7 @@ def build_diff_report(
         budget_checks=budget_checks,
         flips=flips,
         stage_failure_counts=stage_failure_counts,
+        paired_stats=paired_stats,
         added_example_ids=added_ids,
         removed_example_ids=removed_ids,
         warnings=report_warnings,
@@ -344,6 +494,20 @@ def render_diff_markdown(report: DiffReport) -> str:
     )
 
     lines.extend(_render_budget_checks_markdown(report.budget_checks))
+
+    if report.paired_stats is not None:
+        ps = report.paired_stats
+        ci_pct = _format_ci_pct(ps.ci_level)
+        lines.extend(
+            [
+                "### Statistical Significance",
+                "",
+                f"- **Paired examples:** {ps.paired_examples} (`PASS -> FAIL`: {ps.pass_to_fail}, `FAIL -> PASS`: {ps.fail_to_pass})",
+                f"- **Mean score delta ({ci_pct} bootstrap CI):** {ps.mean_score_delta:+.4f} `[{ps.ci_low:+.4f}, {ps.ci_high:+.4f}]`",
+                f"- **McNemar exact p-value (two-sided):** {ps.mcnemar_p_value:.4f}",
+                "",
+            ]
+        )
 
     total_failed = cand.total_examples - cand.passed_examples
     attributed = sum(report.stage_failure_counts.values())
@@ -478,6 +642,15 @@ def render_diff_terminal(report: DiffReport, console: Console) -> None:
     console.print(metrics)
 
     _render_budget_checks_terminal(report.budget_checks, console)
+
+    if report.paired_stats is not None:
+        ps = report.paired_stats
+        ci_pct = _format_ci_pct(ps.ci_level)
+        console.print(
+            f"Paired ({ps.paired_examples}): delta {ps.mean_score_delta:+.4f} "
+            f"{ci_pct} CI [{ps.ci_low:+.4f}, {ps.ci_high:+.4f}] | "
+            f"flips {ps.pass_to_fail} regressed/{ps.fail_to_pass} improved | McNemar p={ps.mcnemar_p_value:.4f}"
+        )
 
     if report.flips:
         flips_table = Table(title=f"Flipped Cases ({len(report.flips)})")

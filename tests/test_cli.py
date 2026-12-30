@@ -106,6 +106,14 @@ def test_cli_compile_check_pass_fail_and_reuse_eval(tmp_path: Path, monkeypatch)
     )
     assert reused.exit_code == EXIT_PASS, reused.output
 
+    sig_fail = runner.invoke(
+        app,
+        ["check", "--config", str(cfg_path), "--min-confidence", "0.95", "--markdown-out", str(md_fail)],
+    )
+    assert sig_fail.exit_code == EXIT_GATE_FAILED, sig_fail.output
+    sig_text = md_fail.read_text(encoding="utf-8")
+    assert "significant_regression" in sig_text and "### Statistical Significance" in sig_text
+
 
 def test_cli_flag_errors_and_uncaught_exception_exit_2(tmp_path: Path, monkeypatch) -> None:
     cfg_path, _ = _scaffold_project(tmp_path)
@@ -115,6 +123,9 @@ def test_cli_flag_errors_and_uncaught_exception_exit_2(tmp_path: Path, monkeypat
 
     res2 = runner.invoke(app, ["check", "--config", str(cfg_path), "--candidate", "a", "--uncompiled"])
     assert res2.exit_code == EXIT_ERROR
+
+    bad_conf = runner.invoke(app, ["check", "--config", str(cfg_path), "--min-confidence", "1.0"])
+    assert bad_conf.exit_code == EXIT_ERROR
 
     monkeypatch.setattr("dspy_gate.cli.load_config", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
     res3 = runner.invoke(app, ["check", "--config", str(cfg_path)])
