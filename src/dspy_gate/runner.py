@@ -56,7 +56,12 @@ def _check_usage_model_warning(prediction: Any, expected_model: str) -> str | No
     return None
 
 
-def _summarize_results(results: list[ExampleResult], model_cfg: ModelConfig) -> MetricsSummary:
+def summarize_examples(
+    results: list[ExampleResult],
+    *,
+    input_cost_per_1m: float | None = None,
+    output_cost_per_1m: float | None = None,
+) -> MetricsSummary:
     total = len(results)
     passed_count = sum(1 for item in results if item.passed)
     error_count = sum(1 for item in results if item.error is not None)
@@ -77,8 +82,8 @@ def _summarize_results(results: list[ExampleResult], model_cfg: ModelConfig) -> 
     est_cost = estimate_cost_per_1k(
         avg_input,
         avg_output,
-        model_cfg.input_cost_per_1m,
-        model_cfg.output_cost_per_1m,
+        input_cost_per_1m,
+        output_cost_per_1m,
     )
 
     return MetricsSummary(
@@ -93,6 +98,14 @@ def _summarize_results(results: list[ExampleResult], model_cfg: ModelConfig) -> 
         avg_output_tokens=avg_output,
         usage_coverage=usage_coverage,
         est_cost_per_1k_usd=est_cost,
+    )
+
+
+def _summarize_results(results: list[ExampleResult], model_cfg: ModelConfig) -> MetricsSummary:
+    return summarize_examples(
+        results,
+        input_cost_per_1m=model_cfg.input_cost_per_1m,
+        output_cost_per_1m=model_cfg.output_cost_per_1m,
     )
 
 
@@ -153,6 +166,7 @@ def evaluate_pipeline(
                     predicted={},
                     stage_results=partial_stages,
                     first_failure_stage=None,
+                    tags=list(record.tags),
                 )
             )
             if error_count > max_errors:
@@ -190,6 +204,7 @@ def evaluate_pipeline(
                 predicted=_serialize_prediction(prediction),
                 stage_results=stage_results,
                 first_failure_stage=first_failure,
+                tags=list(record.tags),
             )
         )
 

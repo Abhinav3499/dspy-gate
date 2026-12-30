@@ -78,6 +78,7 @@ Useful flags:
 - `--candidate <compile_id> --reuse-eval` — diff two saved artifacts offline with zero LLM calls
 - `--uncompiled` — evaluate modified pipeline code/instructions before re-compiling
 - `--min-confidence 0.95` — gate regressions using paired bootstrap confidence (superseding raw `max_accuracy_drop`; also configurable via `budgets.min_confidence` and honored by `migrate --promote`)
+- `--tag <name>` / `--sample <fraction>` / `--smoke` — evaluate a fast tag-filtered or deterministic subset (15% for `--smoke`) and align baseline comparison on matching IDs; enforce per-slice minimums with `budgets.tag_min_accuracy`
 - `--json-out report.json` — write machine-readable JSON output (also supported on `diff` and `migrate`)
 
 Shorthand to diff two saved artifacts offline with prompt/demo unified diffs:

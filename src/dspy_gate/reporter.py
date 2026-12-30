@@ -22,9 +22,10 @@ from dspy_gate.models import (
     MigrationReport,
     MigrationRow,
     PairedStats,
+    SliceSummary,
     StateDiff,
 )
-from dspy_gate.runner import evaluate_budgets
+from dspy_gate.runner import evaluate_budgets, summarize_examples
 from dspy_gate.utils import percentile
 
 MAX_CELL_LEN = 200
@@ -392,6 +393,46 @@ def compute_state_diffs(
     return diffs
 
 
+def slice_eval_report(
+    report: EvalReport,
+    example_ids: set[str],
+    *,
+    input_cost_per_1m: float | None = None,
+    output_cost_per_1m: float | None = None,
+) -> EvalReport:
+    filtered = [item for item in report.examples if item.example_id in example_ids]
+    summary = summarize_examples(
+        filtered,
+        input_cost_per_1m=input_cost_per_1m,
+        output_cost_per_1m=output_cost_per_1m,
+    )
+    return report.model_copy(update={"summary": summary, "examples": filtered})
+
+
+def compute_slice_summaries(examples: list[ExampleResult]) -> list[SliceSummary]:
+    buckets: dict[str, list[ExampleResult]] = {}
+    for item in examples:
+        for tag in dict.fromkeys(item.tags):
+            buckets.setdefault(tag, []).append(item)
+
+    slices: list[SliceSummary] = []
+    for tag in sorted(buckets):
+        rows = buckets[tag]
+        total = len(rows)
+        passed_count = sum(1 for row in rows if row.passed)
+        accuracy = sum(row.score for row in rows) / total
+        slices.append(
+            SliceSummary(
+                tag=tag,
+                total_examples=total,
+                passed_examples=passed_count,
+                accuracy=accuracy,
+                pass_rate=passed_count / total,
+            )
+        )
+    return slices
+
+
 def build_diff_report(
     project: str,
     candidate_report: EvalReport,
@@ -470,6 +511,33 @@ def build_diff_report(
     )
     report_warnings.extend(sig_warnings)
 
+    slice_summaries = compute_slice_summaries(candidate_report.examples)
+    slices_by_tag = {item.tag: item for item in slice_summaries}
+    for tag, min_acc in sorted(budgets.tag_min_accuracy.items()):
+        slice_item = slices_by_tag.get(tag)
+        if slice_item is None:
+            budget_checks.append(
+                BudgetCheckResult(
+                    name=f"tag_min_accuracy:{tag}",
+                    status="SKIPPED",
+                    actual=None,
+                    threshold=min_acc,
+                    message=f"No evaluated examples carry tag '{tag}'.",
+                )
+            )
+            continue
+        passed_tag = slice_item.accuracy + FLOAT_EPSILON >= min_acc
+        op = ">=" if passed_tag else "<"
+        budget_checks.append(
+            BudgetCheckResult(
+                name=f"tag_min_accuracy:{tag}",
+                status="PASS" if passed_tag else "FAIL",
+                actual=slice_item.accuracy,
+                threshold=min_acc,
+                message=f"tag '{tag}' accuracy {slice_item.accuracy:.4f} {op} {min_acc:.4f} (n={slice_item.total_examples})",
+            )
+        )
+
     stage_counter: Counter[str] = Counter(
         item.first_failure_stage
         for item in candidate_report.examples
@@ -491,6 +559,7 @@ def build_diff_report(
         stage_failure_counts=stage_failure_counts,
         paired_stats=paired_stats,
         state_diffs=state_diffs,
+        slice_summaries=slice_summaries,
         added_example_ids=added_ids,
         removed_example_ids=removed_ids,
         warnings=report_warnings,
@@ -613,6 +682,21 @@ def render_diff_markdown(report: DiffReport) -> str:
                 "",
             ]
         )
+
+    if report.slice_summaries:
+        lines.extend(
+            [
+                "### Slice Metrics (by Tag)",
+                "",
+                "| Tag | Count | Accuracy | Pass Rate |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for sl in report.slice_summaries:
+            lines.append(
+                f"| {_md_code(sl.tag)} | {sl.total_examples} | {sl.accuracy:.4f} | {sl.pass_rate:.4f} |"
+            )
+        lines.append("")
 
     total_failed = cand.total_examples - cand.passed_examples
     attributed = sum(report.stage_failure_counts.values())
@@ -774,6 +858,16 @@ def render_diff_terminal(report: DiffReport, console: Console) -> None:
             f"{ci_pct} CI [{ps.ci_low:+.4f}, {ps.ci_high:+.4f}] | "
             f"flips {ps.pass_to_fail} regressed/{ps.fail_to_pass} improved | McNemar p={ps.mcnemar_p_value:.4f}"
         )
+
+    if report.slice_summaries:
+        slice_table = Table(title="Slice Metrics (by Tag)")
+        slice_table.add_column("Tag")
+        slice_table.add_column("Count", justify="right")
+        slice_table.add_column("Accuracy", justify="right")
+        slice_table.add_column("Pass Rate", justify="right")
+        for sl in report.slice_summaries:
+            slice_table.add_row(escape(sl.tag), str(sl.total_examples), f"{sl.accuracy:.4f}", f"{sl.pass_rate:.4f}")
+        console.print(slice_table)
 
     if report.flips:
         flips_table = Table(title=f"Flipped Cases ({len(report.flips)})")

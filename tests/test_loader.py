@@ -165,3 +165,35 @@ def test_load_jsonl_preserves_unicode_line_separators(tmp_path: Path) -> None:
     rows = load_jsonl(jsonl_path)
     assert len(rows) == 1
     assert rows[0].inputs["text"] == "line1\u2028line2"
+
+
+def test_select_eval_subset_and_tags_validation() -> None:
+    from pydantic import ValidationError
+    from dspy_gate.loader import select_eval_subset
+    from dspy_gate.models import DatasetRecord
+
+    rows = [
+        DatasetRecord(id=f"ex-{i}", inputs={"t": str(i)}, expected={"y": "ok"}, tags=["smoke", "p1"] if i < 2 else ["p2", "p2"])
+        for i in range(10)
+    ]
+    assert rows[2].tags == ["p2"]
+
+    with pytest.raises(ValidationError):
+        DatasetRecord(id="bad", inputs={"t": "x"}, expected={"y": "ok"}, tags=["  "])
+
+    tagged = select_eval_subset(rows, tag="smoke")
+    assert [r.id for r in tagged] == ["ex-0", "ex-1"]
+
+    with pytest.raises(LoadError, match="missing-tag"):
+        select_eval_subset(rows, tag="missing-tag")
+
+    sampled_a = select_eval_subset(rows, sample=0.3, seed=42)
+    sampled_b = select_eval_subset(rows, sample=0.3, seed=42)
+    assert len(sampled_a) == 3
+    assert [r.id for r in sampled_a] == [r.id for r in sampled_b]
+
+    smoked = select_eval_subset(rows, smoke=True, seed=42)
+    assert 1 <= len(smoked) <= len(rows)
+
+    with pytest.raises(LoadError):
+        select_eval_subset(rows, sample=0.0)

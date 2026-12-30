@@ -62,6 +62,7 @@ class DatasetRecord(BaseModel):
     inputs: dict[str, Any]
     expected: dict[str, Any]
     split: SplitName | None = None
+    tags: list[str] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
@@ -72,6 +73,20 @@ class DatasetRecord(BaseModel):
         if not stripped:
             raise ValueError("id must not be blank")
         return stripped
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            tag = raw.strip()
+            if not tag:
+                raise ValueError("tags must not contain blank values")
+            if tag not in seen:
+                cleaned.append(tag)
+                seen.add(tag)
+        return cleaned
 
     @field_validator("inputs", "expected")
     @classmethod
@@ -126,6 +141,7 @@ class ExampleResult(BaseModel):
     predicted: dict[str, Any]
     stage_results: list[StageResult] = Field(default_factory=list)
     first_failure_stage: str | None = None
+    tags: list[str] = Field(default_factory=list)
 
 
 class MetricsSummary(BaseModel):
@@ -219,6 +235,14 @@ class StateDiff(BaseModel):
     demos_diff: str = ""
 
 
+class SliceSummary(BaseModel):
+    tag: str
+    total_examples: int
+    passed_examples: int
+    accuracy: float
+    pass_rate: float
+
+
 class DiffReport(BaseModel):
     project: str
     baseline_id: str | None = None
@@ -232,6 +256,7 @@ class DiffReport(BaseModel):
     stage_failure_counts: dict[str, int]
     paired_stats: PairedStats | None = None
     state_diffs: list[StateDiff] = Field(default_factory=list)
+    slice_summaries: list[SliceSummary] = Field(default_factory=list)
     added_example_ids: list[str] = Field(default_factory=list)
     removed_example_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

@@ -291,3 +291,32 @@ def test_cli_diff_command_prompts_and_json_out(tmp_path: Path, monkeypatch) -> N
     )
     assert res2.exit_code == EXIT_GATE_FAILED
     assert json.loads(no_prompts_json.read_text(encoding="utf-8"))["state_diffs"] == []
+
+
+def test_cli_check_subset_tags_and_smoke(tmp_path: Path, monkeypatch) -> None:
+    cfg_path, _ = _scaffold_project(tmp_path)
+    dataset_path = tmp_path / "dataset.jsonl"
+    rows = [json.loads(line) for line in dataset_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for idx, row in enumerate(rows):
+        if row["split"] == "eval":
+            row["tags"] = ["critical"] if idx % 2 == 0 else ["routine"]
+    dataset_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    good_lm = FakeLM(lambda _r, _t: format_fields(severity="P1"), model="openai/gpt-4o", input_tokens=100, output_tokens=50)
+    monkeypatch.setattr("dspy_gate.cli.default_lm_factory", lambda cfg, cache: good_lm)
+    assert runner.invoke(app, ["compile", "--config", str(cfg_path), "--optimizer", "none", "--promote"]).exit_code == EXIT_PASS
+
+    out_json = tmp_path / "tag.json"
+    tag_res = runner.invoke(app, ["check", "--config", str(cfg_path), "--tag", "critical", "--json-out", str(out_json)])
+    assert tag_res.exit_code == EXIT_PASS, tag_res.output
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["candidate_summary"]["total_examples"] == 2
+    assert data["baseline_summary"]["total_examples"] == 2
+    assert data["removed_example_ids"] == []
+    assert [s["tag"] for s in data["slice_summaries"]] == ["critical"]
+
+    smoke_res = runner.invoke(app, ["check", "--config", str(cfg_path), "--smoke"])
+    assert smoke_res.exit_code == EXIT_PASS, smoke_res.output
+
+    bad_combo = runner.invoke(app, ["check", "--config", str(cfg_path), "--smoke", "--sample", "0.5"])
+    assert bad_combo.exit_code == EXIT_ERROR

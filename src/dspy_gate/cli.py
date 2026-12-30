@@ -27,6 +27,7 @@ from dspy_gate.loader import (
     load_metric,
     load_pipeline_factory,
     parse_symbol_spec,
+    select_eval_subset,
 )
 from dspy_gate.models import (
     ArtifactError,
@@ -49,6 +50,7 @@ from dspy_gate.reporter import (
     render_diff_terminal,
     render_migration_markdown,
     render_migration_terminal,
+    slice_eval_report,
 )
 from dspy_gate.runner import evaluate_budgets, evaluate_pipeline
 from dspy_gate.utils import (
@@ -383,6 +385,9 @@ def check(
         "--min-confidence",
         help="Gate regressions on paired bootstrap confidence (e.g. 0.95).",
     ),
+    tag: str | None = typer.Option(None, "--tag", help="Evaluate only eval examples carrying this tag."),
+    sample: float | None = typer.Option(None, "--sample", help="Deterministic eval subset fraction in (0, 1]."),
+    smoke: bool = typer.Option(False, "--smoke", help="Evaluate a fast deterministic 15% smoke subset."),
     use_cache: bool | None = typer.Option(None, "--use-cache/--no-use-cache", help="Override execution.use_cache."),
     markdown_out: Path | None = typer.Option(None, "--markdown-out", help="Write Markdown diff report to path."),
     json_out: Path | None = typer.Option(None, "--json-out", help="Write JSON diff report to path."),
@@ -392,6 +397,11 @@ def check(
             raise ConfigError("--reuse-eval requires --candidate <compile_id>.")
         if candidate is not None and uncompiled:
             raise ConfigError("--candidate and --uncompiled are mutually exclusive.")
+        if smoke and sample is not None:
+            raise ConfigError("--smoke and --sample are mutually exclusive.")
+        subset_active = tag is not None or sample is not None or smoke
+        if reuse_eval and subset_active:
+            raise ConfigError("--reuse-eval cannot be combined with --tag, --sample, or --smoke.")
 
         config = load_config(config_path)
         effective_budgets = _resolve_budgets(config, min_confidence)
@@ -426,6 +436,19 @@ def check(
             effective_cache = _resolve_use_cache(use_cache, config)
             splits = load_dataset_splits(config, require_train=False)
             dataset_hash = compute_dataset_hash(splits)
+            eval_records = splits.eval
+            if subset_active:
+                eval_records = select_eval_subset(
+                    splits.eval,
+                    tag=tag,
+                    sample=sample,
+                    smoke=smoke,
+                    seed=config.split.seed,
+                )
+                runtime_warnings.append(
+                    f"Subset evaluation active ({len(eval_records)}/{len(splits.eval)} eval examples); "
+                    "comparing baseline on matching example IDs."
+                )
             pipeline_factory = load_pipeline_factory(config.pipeline, config.base_dir)
             primary_metric = load_metric(config.metrics.primary, config.base_dir)
             stage_metrics = _load_stage_metrics(config)
@@ -446,9 +469,9 @@ def check(
                 candidate_label = "workspace"
 
             lm = default_lm_factory(config.model, effective_cache)
-            candidate_report, runtime_warnings = evaluate_pipeline(
+            candidate_report, eval_warnings = evaluate_pipeline(
                 module,
-                splits.eval,
+                eval_records,
                 primary_metric,
                 stage_metrics,
                 config.model,
@@ -458,6 +481,24 @@ def check(
                 max_errors=config.execution.max_errors,
                 lm=lm,
             )
+            runtime_warnings.extend(eval_warnings)
+
+            if subset_active and baseline_report is not None and baseline_id is not None:
+                selected_ids = {item.example_id for item in candidate_report.examples}
+                base_manifest = store.load_manifest(baseline_id)
+                sliced_baseline = slice_eval_report(
+                    baseline_report,
+                    selected_ids,
+                    input_cost_per_1m=base_manifest.input_cost_per_1m,
+                    output_cost_per_1m=base_manifest.output_cost_per_1m,
+                )
+                if sliced_baseline.examples:
+                    baseline_report = sliced_baseline
+                else:
+                    baseline_report = None
+                    baseline_id = None
+                    baseline_model = None
+                    runtime_warnings.append("No baseline examples matched the selected subset; skipping baseline diff.")
 
         report = build_diff_report(
             config.project,

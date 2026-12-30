@@ -92,6 +92,20 @@ class BudgetsConfig(StrictConfigModel):
     min_confidence: float | None = Field(default=None, gt=0.5, lt=1.0)
     max_p95_latency_ms: float | None = Field(default=None, gt=0.0)
     max_avg_cost_usd_per_1k: float | None = Field(default=None, ge=0.0)
+    tag_min_accuracy: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("tag_min_accuracy")
+    @classmethod
+    def validate_tag_min_accuracy(cls, values: dict[str, float]) -> dict[str, float]:
+        cleaned: dict[str, float] = {}
+        for name, threshold in values.items():
+            clean_name = _strip_non_blank(name, "tag_min_accuracy tag")
+            if clean_name in cleaned:
+                raise ValueError(f"duplicate tag '{clean_name}' in tag_min_accuracy")
+            if not 0.0 <= threshold <= 1.0:
+                raise ValueError(f"tag_min_accuracy['{clean_name}'] must be between 0.0 and 1.0, got {threshold}")
+            cleaned[clean_name] = threshold
+        return cleaned
 
 
 class SplitConfig(StrictConfigModel):

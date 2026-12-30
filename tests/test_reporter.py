@@ -328,3 +328,39 @@ def test_compute_state_diffs_and_rendering() -> None:
     truncated = compute_state_diffs(base_state, long_state)[0].instructions_diff
     assert truncated.endswith("... (diff truncated)")
     assert len(truncated) <= 4_000
+
+
+def test_slice_metrics_tag_budgets_and_slice_eval_report() -> None:
+    from dspy_gate.reporter import slice_eval_report
+
+    examples = [
+        _example("e1", True, 1.0).model_copy(update={"tags": ["p1", "smoke"], "input_tokens": 100, "output_tokens": 50}),
+        _example("e2", False, 0.0).model_copy(update={"tags": ["p1"], "input_tokens": 100, "output_tokens": 50}),
+        _example("e3", True, 1.0).model_copy(update={"tags": ["p2"], "input_tokens": 100, "output_tokens": 50}),
+    ]
+    cand = EvalReport(model="m", pass_threshold=1.0, dataset_hash="h", summary=_summary(2 / 3, total=3, passed=2), examples=examples)
+    report = build_diff_report(
+        "demo",
+        cand,
+        BudgetsConfig(tag_min_accuracy={"p1": 0.90, "p2": 0.80, "missing": 0.50}),
+    )
+    assert not report.passed
+    assert [(s.tag, s.total_examples, s.accuracy) for s in report.slice_summaries] == [
+        ("p1", 2, pytest.approx(0.5)),
+        ("p2", 1, pytest.approx(1.0)),
+        ("smoke", 1, pytest.approx(1.0)),
+    ]
+    checks = {c.name: c.status for c in report.budget_checks}
+    assert checks["tag_min_accuracy:p1"] == "FAIL"
+    assert checks["tag_min_accuracy:p2"] == "PASS"
+    assert checks["tag_min_accuracy:missing"] == "SKIPPED"
+    assert "### Slice Metrics (by Tag)" in render_diff_markdown(report)
+
+    buf = StringIO()
+    render_diff_terminal(report, Console(file=buf, force_terminal=False))
+    assert "Slice Metrics (by Tag)" in buf.getvalue()
+
+    sliced = slice_eval_report(cand, {"e1", "e3"}, input_cost_per_1m=1.0, output_cost_per_1m=2.0)
+    assert [e.example_id for e in sliced.examples] == ["e1", "e3"]
+    assert sliced.summary.accuracy == pytest.approx(1.0)
+    assert sliced.summary.est_cost_per_1k_usd == pytest.approx(0.20)

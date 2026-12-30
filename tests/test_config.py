@@ -158,3 +158,14 @@ def test_min_confidence_bounds_validation(tmp_path: Path) -> None:
 
     ok_cfg = load_config(_write_yaml(tmp_path / "ok_conf.yaml", VALID_BASE + "budgets:\n  min_confidence: 0.95\n"))
     assert ok_cfg.budgets.min_confidence == pytest.approx(0.95)
+
+
+def test_tag_min_accuracy_validation(tmp_path: Path) -> None:
+    ok_yaml = VALID_BASE + "budgets:\n  tag_min_accuracy:\n    p1: 0.95\n    billing: 0.80\n"
+    cfg = load_config(_write_yaml(tmp_path / "tags_ok.yaml", ok_yaml))
+    assert cfg.budgets.tag_min_accuracy == {"p1": 0.95, "billing": 0.80}
+
+    for label, entry in [("blank", '"  ": 0.5'), ("oob", "p1: 1.5"), ("neg", "p1: -0.1")]:
+        bad_yaml = VALID_BASE + f"budgets:\n  tag_min_accuracy:\n    {entry}\n"
+        with pytest.raises(ConfigError):
+            load_config(_write_yaml(tmp_path / f"tags_bad_{label}.yaml", bad_yaml))

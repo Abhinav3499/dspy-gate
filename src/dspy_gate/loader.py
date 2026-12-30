@@ -187,6 +187,41 @@ def load_dataset_splits(config: GateConfig, *, require_train: bool = False) -> D
     return DatasetSplits(train=train, val=val, eval=eval_set)
 
 
+SMOKE_SAMPLE_RATIO = 0.15
+
+
+def select_eval_subset(
+    records: list[DatasetRecord],
+    *,
+    tag: str | None = None,
+    sample: float | None = None,
+    smoke: bool = False,
+    seed: int = 42,
+) -> list[DatasetRecord]:
+    selected = list(records)
+    if tag is not None:
+        clean_tag = tag.strip()
+        if not clean_tag:
+            raise LoadError("--tag must not be blank.")
+        selected = [record for record in selected if clean_tag in record.tags]
+        if not selected:
+            raise LoadError(f"No eval examples matched tag '{clean_tag}'.")
+
+    ratio = SMOKE_SAMPLE_RATIO if (smoke and sample is None) else sample
+    if ratio is not None:
+        if not 0.0 < ratio <= 1.0:
+            raise LoadError(f"--sample must be between 0.0 and 1.0, got {ratio}.")
+        target_count = min(len(selected), max(1, round(len(selected) * ratio)))
+        if target_count < len(selected):
+            ranked = sorted(
+                range(len(selected)),
+                key=lambda idx: _bucket_score(selected[idx].id or str(idx), seed),
+            )
+            keep_indices = set(ranked[:target_count])
+            selected = [record for idx, record in enumerate(selected) if idx in keep_indices]
+    return selected
+
+
 def record_to_example(record: DatasetRecord) -> dspy.Example:
     combined = {**record.expected, **record.inputs}
     return dspy.Example(**combined).with_inputs(*record.inputs.keys())
