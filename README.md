@@ -1,6 +1,6 @@
 # `dspy-gate`
 
-CI/CD regression testing, spec-compliance gating, and automated model migration for **DSPy** pipelines (`>=3.0`).
+CI/CD regression testing, spec-compliance gating, and automated model migration for **DSPy** pipelines (`>=3.5`).
 
 Instead of treating prompts as static strings, `dspy-gate` versions compiled DSPy module state as immutable snapshots (`compile_id`). On every PR or model switch, it evaluates your pipeline against your labeled JSONL dataset, checks accuracy, p95 latency, and token-cost budgets, pinpoints the earliest failing stage in multi-step pipelines, and writes a Markdown diff report ready for PR comments.
 
@@ -165,7 +165,15 @@ See [docs/HLD.md](docs/HLD.md) for a beginner-friendly overview and design decis
 
 ## GitHub Actions
 
-[`.github/workflows/dspy-gate.yml`](.github/workflows/dspy-gate.yml) uses `pull_request` (never `pull_request_target`) for fork safety:
-- Runs offline `pytest` on every PR (including forks).
+[`.github/workflows/dspy-gate.yml`](.github/workflows/dspy-gate.yml) uses `pull_request` (never `pull_request_target`) for fork safety and also runs on pushes to `main`:
+- Runs offline `pytest` across Python `3.10`–`3.13` and verifies packaging (`python -m build` + `twine check`) on every PR and push.
 - Runs live `dspy-gate check` and posts a sticky PR comment only on same-repo PRs when `OPENAI_API_KEY` is configured.
 - To activate `max_accuracy_drop` regression gating in CI, commit a promoted `.dspy_gate/baseline.json` (and its artifact directory) or pass `--baseline <compile_id>`.
+
+Releases published on GitHub trigger [`.github/workflows/publish.yml`](.github/workflows/publish.yml) to publish to PyPI via Trusted Publishing (OIDC).
+
+## Contributing & License
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for setup and pull request guidelines.
+
+Licensed under the [MIT License](LICENSE).

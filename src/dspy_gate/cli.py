@@ -5,12 +5,18 @@ import platform
 import traceback
 from typing import Any
 
-import click
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 import typer
+
+try:
+    from click.exceptions import Exit as _ClickExit
+except ImportError:  # Typer 0.30+ no longer depends on click.
+    _EXIT_EXCEPTIONS: tuple[type[BaseException], ...] = (typer.Exit,)
+else:
+    _EXIT_EXCEPTIONS = (typer.Exit, _ClickExit)
 
 from dspy_gate.artifacts import ArtifactStore
 from dspy_gate.attribution import warn_unmatched_stage_metrics
@@ -102,7 +108,7 @@ def _run_guarded(ctx: typer.Context, action: Callable[[], int]) -> None:
     verbose = bool((ctx.obj or {}).get("verbose", False))
     try:
         exit_code = action()
-    except (typer.Exit, click.exceptions.Exit):
+    except _EXIT_EXCEPTIONS:
         raise
     except DspyGateError as exc:
         stderr_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")

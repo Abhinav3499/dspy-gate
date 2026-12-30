@@ -1,6 +1,8 @@
 name: dspy-gate
 
 on:
+  push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -8,6 +10,29 @@ permissions:
 
 jobs:
   test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run offline tests
+        run: pytest -v
+
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,15 +45,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install package and dev dependencies
-        run: pip install -e ".[dev]"
+      - name: Install build and twine
+        run: pip install build twine
 
-      - name: Run offline tests
-        run: pytest -v
+      - name: Build distributions
+        run: python -m build
+
+      - name: Validate package metadata
+        run: twine check dist/*
+
+      - name: Smoke-test built wheel in clean venv
+        run: |
+          python -m venv /tmp/dspy-gate-wheel-smoke
+          /tmp/dspy-gate-wheel-smoke/bin/pip install dist/*.whl
+          /tmp/dspy-gate-wheel-smoke/bin/dspy-gate --help
 
   gate-check:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       pull-requests: write

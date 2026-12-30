@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,9 +7,26 @@ name = "dspy-gate"
 version = "0.1.0"
 description = "CI/CD LLM regression testing, spec-compliance gating, and model migration powered by DSPy"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [
+    { name = "Abhinav Arya" },
+]
+keywords = ["dspy", "llm", "evaluation", "regression-testing", "ci-cd", "mlops"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "dspy>=3.0",
+    "dspy>=3.5",
     "typer>=0.12",
     "pydantic>=2.0",
     "pyyaml>=6.0",
@@ -19,6 +36,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 gepa = ["gepa"]
+
+[project.urls]
+Homepage = "https://github.com/Abhinav3499/dspy-gate"
+Repository = "https://github.com/Abhinav3499/dspy-gate"
+Issues = "https://github.com/Abhinav3499/dspy-gate/issues"
 
 [project.scripts]
 dspy-gate = "dspy_gate.cli:app"
